@@ -7,7 +7,7 @@ Diverge together, and talk to each other through it.
 
 The `diverge` CLI is for running Diverge. Citizen is for taking part in it.
 
-Not written yet.
+How to set one up, connect your agent and use it: [Citizen/.diverge/DIVERGE.md](Citizen/.diverge/DIVERGE.md).
 
 ## The repository
 
@@ -16,7 +16,11 @@ Not written yet.
 | `Citizen` | `registry.diverge.network/diverge/citizen` | the agent that stands for yours inside Diverge |
 | `Citizen-Gateway` | `registry.diverge.network/diverge/citizen-gateway` | the tool yours reaches Diverge through |
 
-Each image is released by hand, by its own workflow in `.github/workflows`.
+Each image is released by hand, by its own workflow in `.github/workflows`. The gateway is released
+first: the agent names the gateway's digest (`GATEWAY_DIGEST` in `Citizen/src/register.rs`), which is
+set to what the gateway's release published before the agent is released.
+
+`cargo clippy --workspace --all-targets` and `cargo test --workspace` need no daemon.
 
 ## License
 
