@@ -148,12 +148,9 @@ impl Watch {
         let Ok(mut inner) = self.inner.lock() else { return };
         happened(&mut inner);
         if let Some((_, sender)) = inner.open.as_ref() {
-            match sender.try_send(item) {
-                Ok(()) => return,
-                Err(mpsc::error::TrySendError::Full(item) | mpsc::error::TrySendError::Closed(item)) => {
-                    inner.open = None;
-                    hold(&mut inner, item);
-                }
+            if let Err(mpsc::error::TrySendError::Full(item) | mpsc::error::TrySendError::Closed(item)) = sender.try_send(item) {
+                inner.open = None;
+                hold(&mut inner, item);
             }
         } else {
             hold(&mut inner, item);

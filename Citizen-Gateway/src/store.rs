@@ -75,6 +75,7 @@ pub enum Store {
     /// The gateway's `instance` database.
     Postgres,
     /// Memory, for a test.
+    #[cfg_attr(not(test), allow(dead_code))]
     Memory(Mutex<Memory>),
 }
 
@@ -116,6 +117,7 @@ fn poisoned<T>(_: T) -> String {
 
 impl Store {
     /// A store in memory, empty.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn memory() -> Self {
         Store::Memory(Mutex::new(Memory::default()))
     }

@@ -1,0 +1,327 @@
+//! The outside agent's MCP server, beneath `/api/mcp`: it is how an
+//! agent of your own is the gateway's Diverge agent.
+//!
+//! The agent declares the gateway with its API exposed on a provider,
+//! so `/api` has a public URL, and that URL's `/mcp` is this path. The
+//! rules:
+//!
+//! 1. **Every request carries `Authorization: Bearer <key>`**, the
+//!    gateway's key. One with none, or another, is `401`, before
+//!    anything of MCP is read.
+//! 2. **The regular tools and resources are the agent's**, as the daemon
+//!    serves them to it, asked for over one connect scope on the agent:
+//!    opened at the first request that needs it, shared by every
+//!    session, and closed once [`IDLE`] has passed with no request.
+//!    While it is open the agent's container is held up. A scope found
+//!    gone is opened again: a list or a read once more on a new one, a
+//!    call never.
+//! 3. **The gateway's own tools** ([`special`]) are listed after them.
+//!    A regular tool of the same name as one of them is not listed.
+//! 4. **A regular call is told to the agent's run**, as `tool_call` when
+//!    it arrives and `tool_result` when its result goes back; a resource
+//!    read the same, as a call of `resources/read`. The gateway's own
+//!    tools are not.
+//! 5. **The notice.** A regular call's result is given a first block,
+//!    `<Citizen>…</Citizen>`, saying how many messages arrived while it
+//!    ran and were not announced by another call ([`inbox`]). What the
+//!    run is told is the result without it.
+//! 6. **Every request but a wait for a message is the outside agent
+//!    busy**, for the idle clock ([`watch`]).
+//! 7. What the agent's tools notify of is sent to every open session.
+//!
+//! [`inbox`]: crate::inbox
+//! [`watch`]: crate::watch
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use diverge_sdk::daemon::endpoints::agents::connect;
+use diverge_sdk::provider::endpoints::containers::client::UnaryError;
+use futures_util::StreamExt as _;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, EmbeddedResource, Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{NotificationContext, Peer, RequestContext};
+use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData, RoleServer, ServerHandler};
+use serde_json::{Value, json};
+
+use crate::inbox::notice;
+use crate::state::{INBOX, STORE, WATCH};
+use crate::watch::Item;
+use crate::{caller, daemon, register, special};
+
+/// The path of the server.
+pub const PATH: &str = "/api/mcp";
+
+/// How long the scope is kept with no request (rule 2).
+pub const IDLE: Duration = Duration::from_secs(300);
+
+/// What the server tells a client of itself.
+const INSTRUCTIONS: &str = "You are a Diverge agent: a member of a Diverge network, with the tools it gives you and the messages it sends you. \
+Tools named `<server>_<tool>` are this agent's Diverge tools; using them is part of your work there, and is recorded in the agent's log. \
+What you want whoever messaged you to read, say with send_text: nothing else you write is seen in Diverge. \
+Messages sent to you wait until you open them: list_messages and open_message, or wait_open_next_message to wait for the next. \
+A tool result may begin with a <Citizen> notice saying new messages have arrived.";
+
+/// The connect scope on the agent (rule 2).
+struct Scope {
+    /// The scope.
+    agent: connect::client::execute::ExecuteHandle,
+    /// When it last answered a request.
+    used: Mutex<Instant>,
+}
+
+/// The open scope.
+static SCOPE: tokio::sync::Mutex<Option<Arc<Scope>>> = tokio::sync::Mutex::const_new(None);
+
+/// The open sessions (rule 7).
+static PEERS: Mutex<Vec<Peer<RoleServer>>> = Mutex::new(Vec::new());
+
+/// The routes: the server at [`PATH`] and beneath it, behind rule 1.
+pub fn routes() -> Router {
+    let served = StreamableHttpService::new(|| Ok(Proxy), crate::sessions(), StreamableHttpServerConfig::default());
+    Router::new().nest_service(PATH, served).layer(axum::middleware::from_fn(keyed))
+}
+
+/// A refusal before MCP: the status, and why.
+fn turned_away(status: StatusCode, why: &str) -> Response {
+    let body = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32001, "message": why } });
+    (status, [(header::CONTENT_TYPE, "application/json"), (header::WWW_AUTHENTICATE, "Bearer")], body.to_string()).into_response()
+}
+
+/// Rule 1.
+async fn keyed(request: Request, next: Next) -> Response {
+    let Some(given) = caller::bearer(request.headers()) else {
+        return turned_away(StatusCode::UNAUTHORIZED, "this MCP server takes the gateway's key: send `Authorization: Bearer <key>`");
+    };
+    match STORE.key().await {
+        Ok(key) if caller::keyed(&given, &key) => next.run(request).await,
+        Ok(_) => turned_away(StatusCode::UNAUTHORIZED, "that is not the gateway's key"),
+        Err(why) => turned_away(StatusCode::SERVICE_UNAVAILABLE, &format!("the key could not be read: {why}")),
+    }
+}
+
+/// Rule 2: the scope let go of, where it is still the one open.
+async fn gone(scope: &Arc<Scope>) {
+    {
+        let mut held = SCOPE.lock().await;
+        if held.as_ref().is_some_and(|held| Arc::ptr_eq(held, scope)) {
+            *held = None;
+        }
+    }
+    let _ = scope.agent.disconnect().await;
+}
+
+/// Rule 2: the scope, opened where none is.
+async fn upstream() -> Result<Arc<Scope>, ErrorData> {
+    let mut held = SCOPE.lock().await;
+    if let Some(scope) = held.as_ref() {
+        if let Ok(mut used) = scope.used.lock() {
+            *used = Instant::now();
+        }
+        return Ok(Arc::clone(scope));
+    }
+    let registered = register::registered().ok_or_else(|| ErrorData::internal_error("the gateway is not registered", None))?;
+    let handle = daemon::handle().await.map_err(|why| ErrorData::internal_error(format!("the daemon was not reached: {why}"), None))?;
+    let request = connect::client::request::Frame { agent: registered.agent.reference(), relay: None };
+    let agent = match connect::client::execute::execute(&handle, &request).await {
+        Ok(agent) => agent,
+        Err(error) => {
+            daemon::forget().await;
+            return Err(ErrorData::internal_error(format!("the agent could not be connected to: {error}"), None));
+        }
+    };
+    let scope = Arc::new(Scope { agent, used: Mutex::new(Instant::now()) });
+    *held = Some(Arc::clone(&scope));
+    tokio::spawn(notified(Arc::clone(&scope)));
+    tokio::spawn(reaped(Arc::clone(&scope)));
+    Ok(scope)
+}
+
+/// Rule 7: the scope's notifications, sent on to the open sessions,
+/// until the scope ends.
+async fn notified(scope: Arc<Scope>) {
+    if let Ok(mut notifications) = scope.agent.notifications().await {
+        while let Some(Ok(notification)) = notifications.next().await {
+            let peers: Vec<Peer<RoleServer>> = match PEERS.lock() {
+                Ok(mut peers) => {
+                    peers.retain(|peer| !peer.is_transport_closed());
+                    peers.clone()
+                }
+                Err(_) => Vec::new(),
+            };
+            for peer in peers {
+                let _ = peer.send_notification(notification.clone()).await;
+            }
+        }
+    }
+    // The notifications ended, which is the scope's end or its fault:
+    // the next request opens another.
+    gone(&scope).await;
+}
+
+/// Rule 2: the scope closed once it has gone [`IDLE`].
+async fn reaped(scope: Arc<Scope>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let held = SCOPE.lock().await.as_ref().is_some_and(|held| Arc::ptr_eq(held, &scope));
+        if !held {
+            return;
+        }
+        if scope.used.lock().map(|used| used.elapsed() >= IDLE).unwrap_or(true) {
+            gone(&scope).await;
+            return;
+        }
+    }
+}
+
+/// One exchange on the scope (rule 2). `$again` is whether an exchange
+/// the scope did not answer is asked once more, on a new scope. What the
+/// daemon refuses is the answer, and is never asked again.
+macro_rules! ask {
+    ($again:expr, |$scope:ident| $exchange:expr) => {{
+        let mut again: bool = $again;
+        loop {
+            let $scope = upstream().await?;
+            match $exchange.await {
+                Ok(answer) => break Ok(answer),
+                Err(UnaryError::Refused(error)) => break Err(error),
+                Err(error) => {
+                    gone(&$scope).await;
+                    if !std::mem::replace(&mut again, false) {
+                        break Err(ErrorData::internal_error(format!("the agent did not answer: {error}"), None));
+                    }
+                }
+            }
+        }
+    }};
+}
+
+/// An id for one call or read, the gateway's own.
+fn numbered(what: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("{what}{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A result, as MCP writes it, for the run (rule 4).
+fn written(result: &CallToolResult) -> Value {
+    serde_json::to_value(result).unwrap_or(Value::Null)
+}
+
+/// An error, as a result, for the run (rule 4).
+fn failed(error: &ErrorData) -> Value {
+    written(&CallToolResult::error(vec![ContentBlock::text(error.message.to_string())]))
+}
+
+/// Rule 5: the notice, put first.
+pub fn noticed(mut result: CallToolResult, count: usize) -> CallToolResult {
+    if count > 0 {
+        result.content.insert(0, ContentBlock::text(notice(count)));
+    }
+    result
+}
+
+/// The server: everything it holds is the gateway's.
+#[derive(Debug, Clone, Default)]
+pub struct Proxy;
+
+impl ServerHandler for Proxy {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_resources().enable_resources_list_changed().enable_tools().enable_tool_list_changed().build())
+            .with_server_info(Implementation::new(crate::mcp::NAME, env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    /// Rule 7: the session, kept for the agent's notifications.
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if let Ok(mut peers) = PEERS.lock() {
+            peers.retain(|peer| !peer.is_transport_closed());
+            peers.push(context.peer);
+        }
+    }
+
+    /// Rules 2, 3 and 6.
+    async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        let _busy = WATCH.busy();
+        let listed: Result<ListToolsResult, ErrorData> = ask!(true, |scope| scope.agent.list_tools(None));
+        let mut tools = match listed {
+            Ok(listed) => listed.tools,
+            // The gateway's own tools all the same: the messages are
+            // there whether or not the agent's tools are.
+            Err(error) => {
+                eprintln!("mcp: the agent's tools could not be listed: {}", error.message);
+                Vec::new()
+            }
+        };
+        tools.retain(|tool| !special::special(&tool.name));
+        tools.extend(special::tools());
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    /// Rules 2 to 6.
+    async fn call_tool(&self, request: CallToolRequestParams, _context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+        let arguments = request.arguments.unwrap_or_default();
+        // Rules 3 and 6.
+        if special::special(&request.name) {
+            let _busy = (request.name != special::WAIT_OPEN_NEXT_MESSAGE).then(|| WATCH.busy());
+            return Ok(CallToolResponse::from(special::call(&request.name, arguments).await));
+        }
+        let _busy = WATCH.busy();
+        let begun = INBOX.begin().await;
+        let name = request.name;
+        // Rule 4.
+        let call = numbered("call");
+        WATCH.emit(Item::ToolCall { call: call.clone(), name: name.to_string(), arguments: Value::Object(arguments.clone()) });
+        let called: Result<CallToolResult, ErrorData> = ask!(false, |scope| scope.agent.call_tool(CallToolRequestParams::new(name.clone()).with_arguments(arguments.clone())));
+        WATCH.emit(Item::ToolResult { call, result: called.as_ref().map(written).unwrap_or_else(failed) });
+        // Rule 5.
+        let result = called?;
+        let count = INBOX.announce(begun).await;
+        Ok(CallToolResponse::from(noticed(result, count)))
+    }
+
+    /// Rules 2 and 6.
+    async fn list_resources(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
+        let _busy = WATCH.busy();
+        ask!(true, |scope| scope.agent.list_resources(None))
+    }
+
+    /// There are no resource templates: the daemon carries none.
+    async fn list_resource_templates(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, ErrorData> {
+        Ok(ListResourceTemplatesResult::with_all_items(Vec::new()))
+    }
+
+    /// Rules 2, 4 and 6.
+    async fn read_resource(&self, request: ReadResourceRequestParams, _context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
+        let _busy = WATCH.busy();
+        let uri = request.uri;
+        let call = numbered("read");
+        WATCH.emit(Item::ToolCall { call: call.clone(), name: "resources/read".to_string(), arguments: json!({ "uri": uri }) });
+        let read: Result<_, ErrorData> = ask!(true, |scope| scope.agent.read_resource(ReadResourceRequestParams::new(uri.clone())));
+        let result = match &read {
+            Ok(read) => written(&CallToolResult::success(read.contents.iter().cloned().map(|contents| ContentBlock::Resource(EmbeddedResource::new(contents))).collect())),
+            Err(error) => failed(error),
+        };
+        WATCH.emit(Item::ToolResult { call, result });
+        Ok(ReadResourceResponse::from(read?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_notice_comes_first_and_only_when_there_is_news() {
+        let result = CallToolResult::success(vec![ContentBlock::text("done")]);
+        assert_eq!(noticed(result.clone(), 0).content, vec![ContentBlock::text("done")]);
+        assert_eq!(noticed(result, 2).content, vec![ContentBlock::text("<Citizen>\nYou have 2 new messages.\n</Citizen>\n\n"), ContentBlock::text("done")]);
+    }
+}

@@ -104,11 +104,6 @@ impl Inbox {
         Inbox { store, inner: Mutex::new(Inner::default()) }
     }
 
-    /// The store, for the key.
-    pub fn store(&self) -> &'static Store {
-        self.store
-    }
-
     /// Rules 1 and 2: messages arrived, each its key and its content.
     pub async fn enqueue(&self, messages: Vec<(String, Vec<ContentBlock>)>) -> Result<(), String> {
         let mut inner = self.inner.lock().await;

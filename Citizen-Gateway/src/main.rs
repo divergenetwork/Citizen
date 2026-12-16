@@ -15,7 +15,9 @@ mod caller;
 mod daemon;
 mod inbox;
 mod mcp;
+mod proxy;
 mod register;
+mod special;
 mod state;
 mod store;
 mod watch;
@@ -69,7 +71,8 @@ async fn serve() -> Result<(), String> {
         .route("/api/url", get(api::url))
         .route("/api/key", get(api::key))
         .route("/api/watch", post(api::watch))
-        .route("/api/enqueue", post(api::enqueue));
+        .route("/api/enqueue", post(api::enqueue))
+        .merge(proxy::routes());
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], diverge_sdk::container_proxy::inside::port()));
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;
     axum::serve(listener, app).await.map_err(|error| error.to_string())
