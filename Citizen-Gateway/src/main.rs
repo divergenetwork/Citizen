@@ -13,6 +13,7 @@ mod api;
 mod arguments;
 mod caller;
 mod daemon;
+mod inbox;
 mod mcp;
 mod register;
 mod state;

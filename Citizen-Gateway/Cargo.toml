@@ -35,3 +35,7 @@ serde_json = { workspace = true }
 # The key and the messages, in the tool's own database.
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
+
+[dev-dependencies]
+# A wait's timeout, passed in no time.
+tokio = { workspace = true, features = ["test-util"] }
