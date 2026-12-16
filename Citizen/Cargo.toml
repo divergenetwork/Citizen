@@ -1,0 +1,18 @@
+# The image `citizen`: the agent that stands inside Diverge for an
+# agent of your own, running anywhere.
+[package]
+name = "citizen"
+publish = false
+# The image's version: what a release tags it with. The two images are
+# released apart, so each has its own.
+version = "1.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "citizen"
+path = "src/main.rs"
+
+[dependencies]
