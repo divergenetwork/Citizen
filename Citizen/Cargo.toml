@@ -16,3 +16,25 @@ name = "citizen"
 path = "src/main.rs"
 
 [dependencies]
+# The container's contract with the proxy beside it (registration, the
+# run, the queue, the daemon connection) and the daemon's API request
+# the agent reaches its gateway by.
+diverge-sdk = { workspace = true }
+# The run, as a stream of events.
+async-stream = { workspace = true }
+# The program's door: an HTTP server on the loopback the proxy dials.
+axum = { workspace = true }
+# The gateway's answer, as a stream.
+futures-util = { workspace = true }
+# The content a tool's result and a message are made of.
+rmcp = { workspace = true }
+# `--schema` states the arguments'.
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The id of the gateway template the agent declares, as the daemon
+# names it: the SHA-256 of the template's canonical bytes, in
+# hexadecimal. The same versions the daemon hashes with.
+sha2 = { version = "=0.11.1" }
+hex = { version = "0.4.3" }
+tokio = { workspace = true }

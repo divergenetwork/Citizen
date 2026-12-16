@@ -1,4 +1,59 @@
 //! Citizen: the agent that stands inside Diverge for an agent of your
-//! own. Not written yet.
+//! own, running anywhere.
+//!
+//! The agent declares its gateway ([`register`]), one of its own, whose
+//! API is exposed at a public URL. The outside agent reaches Diverge
+//! there, by MCP. The agent holds a watch on the gateway for its whole
+//! life ([`pump`]), and emits what the outside agent does in its runs
+//! ([`run`]): its regular tool calls with their results, and what it
+//! sends. The messages the agent is sent are handed to the gateway,
+//! where the outside agent opens them.
+//!
+//! `citizen` serves; `citizen --schema` prints the JSON Schema of its
+//! arguments.
 
-fn main() {}
+mod arguments;
+mod convert;
+mod pump;
+mod register;
+mod run;
+mod tool;
+
+use std::io::Write as _;
+
+use crate::arguments::Arguments;
+
+fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    match (arguments.next(), arguments.next()) {
+        (None, None) => {}
+        (Some(argument), None) if argument == "--schema" => return schema(),
+        _ => {
+            let _ = writeln!(std::io::stderr(), "usage: citizen [--schema]");
+            std::process::exit(2);
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the runtime could not be built");
+    runtime.block_on(serve());
+}
+
+/// `--schema`: the JSON Schema of [`Arguments`], pretty-printed.
+fn schema() {
+    match serde_json::to_string_pretty(&schemars::schema_for!(Arguments)) {
+        Ok(text) => println!("{text}"),
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "{error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The server, for the container's life, bound on the loopback.
+async fn serve() {
+    let app = axum::Router::new()
+        .route("/register", axum::routing::post(register::register))
+        .route("/run", axum::routing::post(run::run))
+        .route("/enqueue", axum::routing::post(run::enqueue));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", diverge_sdk::container_proxy::inside::port())).await.expect("the port could not be bound");
+    axum::serve(listener, app).await.expect("the server stopped unexpectedly");
+}
