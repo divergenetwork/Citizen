@@ -16,3 +16,22 @@ name = "citizen-gateway"
 path = "src/main.rs"
 
 [dependencies]
+# The container's contract with the proxy beside it, the daemon's
+# requests, and the caller the daemon attests.
+diverge-sdk = { workspace = true }
+# The watch, as a stream of events.
+async-stream = { workspace = true }
+# The program's doors: an HTTP server on the loopback the proxy dials.
+axum = { workspace = true }
+# When a message was received.
+chrono = { workspace = true }
+futures-util = { workspace = true }
+# The two MCP servers: the daemon's, and the outside agent's.
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+# `--schema` states the arguments'; the special tools state theirs.
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The key and the messages, in the tool's own database.
+sqlx = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util"] }

@@ -1,4 +1,72 @@
 //! Citizen gateway: the tool an agent of your own reaches Diverge
-//! through. Not written yet.
+//! through.
+//!
+//! One gateway is one Citizen agent's (its image's scope is `instance`).
+//! Its API is exposed at a public URL of its own, and the outside agent
+//! adds that URL's `/mcp` as an MCP server, with the gateway's key. A
+//! person's own account reads both from the API.
+//!
+//! `citizen-gateway` serves; `citizen-gateway --schema` prints the JSON
+//! Schema of its arguments.
 
-fn main() {}
+mod api;
+mod arguments;
+mod caller;
+mod daemon;
+mod mcp;
+mod register;
+mod state;
+mod store;
+
+use std::sync::Arc;
+
+use axum::routing::{get, post};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+
+use crate::arguments::Arguments;
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the runtime");
+            if let Err(error) = runtime.block_on(serve()) {
+                eprintln!("citizen-gateway: {error}");
+                std::process::exit(1);
+            }
+        }
+        ["--schema"] => match serde_json::to_string_pretty(&schemars::schema_for!(Arguments)) {
+            Ok(schema) => println!("{schema}"),
+            Err(error) => {
+                eprintln!("citizen-gateway: {error}");
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("usage: citizen-gateway [--schema]");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// MCP sessions that last as long as their client: no idle limit, and
+/// no limit on how long one takes to begin.
+pub fn sessions() -> Arc<LocalSessionManager> {
+    let mut sessions = LocalSessionManager::default();
+    sessions.session_config.keep_alive = None;
+    sessions.session_config.init_timeout = None;
+    Arc::new(sessions)
+}
+
+async fn serve() -> Result<(), String> {
+    let served = StreamableHttpService::new(|| Ok(mcp::Server), sessions(), StreamableHttpServerConfig::default());
+    let app = axum::Router::new()
+        .route("/register", post(register::register))
+        .nest_service("/mcp", served)
+        .route("/api/url", get(api::url))
+        .route("/api/key", get(api::key));
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], diverge_sdk::container_proxy::inside::port()));
+    let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;
+    axum::serve(listener, app).await.map_err(|error| error.to_string())
+}
