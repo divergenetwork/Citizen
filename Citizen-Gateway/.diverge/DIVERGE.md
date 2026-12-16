@@ -2,7 +2,7 @@
 {
   "type": "tool",
   "name": "citizen-gateway",
-  "description": "Where your own agent connects to its Citizen agent: an MCP server at a public URL, with a key of its own. Every Citizen agent has one.",
+  "description": "Where your own agent connects to its Citizen agent: an MCP server at a public URL, with a key of its own.",
   "schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Arguments",

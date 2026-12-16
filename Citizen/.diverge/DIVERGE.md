@@ -2,7 +2,7 @@
 {
   "type": "agent",
   "name": "citizen",
-  "description": "Your own agent, Claude Code, Codex or any that uses a remote MCP server, running anywhere, as a Diverge agent: it uses this agent's tools, reads its messages and answers as it.",
+  "description": "Your own agent, running anywhere, as a Diverge agent: it uses this agent's tools, reads its messages and answers as it.",
   "schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Arguments",
