@@ -18,4 +18,6 @@ Not written yet.
 
 Each image is released by hand, by its own workflow in `.github/workflows`.
 
-MIT licensed. © Objective Artificial Intelligence, Inc.
+## License
+
+[MIT](LICENSE), © Objective Artificial Intelligence, Inc.
