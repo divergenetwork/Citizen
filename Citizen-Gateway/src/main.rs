@@ -18,6 +18,7 @@ mod mcp;
 mod register;
 mod state;
 mod store;
+mod watch;
 
 use std::sync::Arc;
 
@@ -66,7 +67,9 @@ async fn serve() -> Result<(), String> {
         .route("/register", post(register::register))
         .nest_service("/mcp", served)
         .route("/api/url", get(api::url))
-        .route("/api/key", get(api::key));
+        .route("/api/key", get(api::key))
+        .route("/api/watch", post(api::watch))
+        .route("/api/enqueue", post(api::enqueue));
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], diverge_sdk::container_proxy::inside::port()));
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;
     axum::serve(listener, app).await.map_err(|error| error.to_string())
