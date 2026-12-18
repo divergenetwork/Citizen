@@ -15,6 +15,7 @@ mod caller;
 mod daemon;
 mod inbox;
 mod mcp;
+mod peers;
 mod proxy;
 mod register;
 mod special;

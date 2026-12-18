@@ -10,8 +10,9 @@
 //!    anything of MCP is read.
 //! 2. **The regular tools and resources are the agent's**, as the daemon
 //!    serves them to it, asked for over one connect scope on the agent:
-//!    opened at the first request that needs it, shared by every
-//!    session, and closed once [`IDLE`] has passed with no request.
+//!    opened at the first request that needs it, or by a listen stream,
+//!    shared by every session, and closed once [`IDLE`] has passed with
+//!    no request and no listen stream open.
 //!    While it is open the agent's container is held up. A scope found
 //!    gone is opened again: a list or a read once more on a new one, a
 //!    call never.
@@ -27,12 +28,18 @@
 //!    run is told is the result without it.
 //! 6. **Every request but a wait for a message is the outside agent
 //!    busy**, for the idle clock ([`watch`]).
-//! 7. What the agent's tools notify of is sent to every open session.
+//! 7. **What the agent's tools notify of reaches the outside agent on
+//!    either version**: every session of 2025-11-25 or before, and every
+//!    `subscriptions/listen` stream of 2026-07-28; progress reaches the
+//!    call it is about, whose `progressToken` is carried to the agent's
+//!    tool ([`peers`]).
+//!
+//! [`peers`]: crate::peers
 //!
 //! [`inbox`]: crate::inbox
 //! [`watch`]: crate::watch
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -45,14 +52,16 @@ use diverge_sdk::provider::endpoints::containers::client::UnaryError;
 use futures_util::StreamExt as _;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, EmbeddedResource, Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
-use rmcp::service::{NotificationContext, Peer, RequestContext};
+use rmcp::service::{NotificationContext, RequestContext, SubscriptionContext};
+use tokio::sync::Mutex;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
 use crate::inbox::notice;
+use crate::peers::PEERS;
 use crate::state::{INBOX, STORE, WATCH};
 use crate::watch::Item;
 use crate::{caller, daemon, register, special};
@@ -80,9 +89,6 @@ struct Scope {
 
 /// The open scope.
 static SCOPE: tokio::sync::Mutex<Option<Arc<Scope>>> = tokio::sync::Mutex::const_new(None);
-
-/// The open sessions (rule 7).
-static PEERS: Mutex<Vec<Peer<RoleServer>>> = Mutex::new(Vec::new());
 
 /// The routes: the server at [`PATH`] and beneath it, behind rule 1.
 pub fn routes() -> Router {
@@ -123,9 +129,7 @@ async fn gone(scope: &Arc<Scope>) {
 async fn upstream() -> Result<Arc<Scope>, ErrorData> {
     let mut held = SCOPE.lock().await;
     if let Some(scope) = held.as_ref() {
-        if let Ok(mut used) = scope.used.lock() {
-            *used = Instant::now();
-        }
+        *scope.used.lock().await = Instant::now();
         return Ok(Arc::clone(scope));
     }
     let registered = register::registered().ok_or_else(|| ErrorData::internal_error("the gateway is not registered", None))?;
@@ -145,21 +149,12 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
     Ok(scope)
 }
 
-/// Rule 7: the scope's notifications, sent on to the open sessions,
+/// Rule 7: the scope's notifications, sent on to the outside agent,
 /// until the scope ends.
 async fn notified(scope: Arc<Scope>) {
     if let Ok(mut notifications) = scope.agent.notifications().await {
         while let Some(Ok(notification)) = notifications.next().await {
-            let peers: Vec<Peer<RoleServer>> = match PEERS.lock() {
-                Ok(mut peers) => {
-                    peers.retain(|peer| !peer.is_transport_closed());
-                    peers.clone()
-                }
-                Err(_) => Vec::new(),
-            };
-            for peer in peers {
-                let _ = peer.send_notification(notification.clone()).await;
-            }
+            PEERS.broadcast(notification).await;
         }
     }
     // The notifications ended, which is the scope's end or its fault:
@@ -175,7 +170,7 @@ async fn reaped(scope: Arc<Scope>) {
         if !held {
             return;
         }
-        if scope.used.lock().map(|used| used.elapsed() >= IDLE).unwrap_or(true) {
+        if scope.used.lock().await.elapsed() >= IDLE && !PEERS.listening().await {
             gone(&scope).await;
             return;
         }
@@ -202,6 +197,15 @@ macro_rules! ask {
             }
         }
     }};
+}
+
+/// Rule 7: the outside agent's `progressToken`, and nothing else of
+/// its request's `_meta`, carried to the agent's tool.
+fn carried<P: rmcp::model::RequestParamsMeta>(mut params: P, token: Option<rmcp::model::ProgressToken>) -> P {
+    if let Some(token) = token {
+        params.set_progress_token(token);
+    }
+    params
 }
 
 /// An id for one call or read, the gateway's own.
@@ -241,10 +245,28 @@ impl ServerHandler for Proxy {
 
     /// Rule 7: the session, kept for the agent's notifications.
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        if let Ok(mut peers) = PEERS.lock() {
-            peers.retain(|peer| !peer.is_transport_closed());
-            peers.push(context.peer);
+        PEERS.insert(context.peer).await;
+    }
+
+    /// Rule 7: a client of 2026-07-28 hears the agent's notifications on
+    /// a listen stream. Whatever it asks for is accepted, and rmcp trims
+    /// it to what [`get_info`](Self::get_info) advertises: the tool-list
+    /// and resource-list changes.
+    fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        Some(requested.clone())
+    }
+
+    /// Rules 2 and 7: one listen stream, for as long as it is open. It
+    /// opens the scope, so there is something to hear before the first
+    /// call, and keeps it open.
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let id = PEERS.listen(context.sink().clone()).await;
+        if let Err(error) = upstream().await {
+            eprintln!("mcp: a listen stream opened, and the agent could not be connected to: {}", error.message);
         }
+        context.cancelled().await;
+        PEERS.unlisten(id).await;
+        Ok(())
     }
 
     /// Rules 2, 3 and 6.
@@ -266,7 +288,7 @@ impl ServerHandler for Proxy {
     }
 
     /// Rules 2 to 6.
-    async fn call_tool(&self, request: CallToolRequestParams, _context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         let arguments = request.arguments.unwrap_or_default();
         // Rules 3 and 6.
         if special::special(&request.name) {
@@ -279,7 +301,10 @@ impl ServerHandler for Proxy {
         // Rule 4.
         let call = numbered("call");
         WATCH.emit(Item::ToolCall { call: call.clone(), name: name.to_string(), arguments: Value::Object(arguments.clone()) });
-        let called: Result<CallToolResult, ErrorData> = ask!(false, |scope| scope.agent.call_tool(CallToolRequestParams::new(name.clone()).with_arguments(arguments.clone())));
+        // Rule 7.
+        let token = PEERS.call(context.meta.get_progress_token(), context.peer.clone()).await;
+        let called: Result<CallToolResult, ErrorData> = ask!(false, |scope| scope.agent.call_tool(carried(CallToolRequestParams::new(name.clone()).with_arguments(arguments.clone()), token.clone())));
+        PEERS.called(token).await;
         WATCH.emit(Item::ToolResult { call, result: called.as_ref().map(written).unwrap_or_else(failed) });
         // Rule 5.
         let result = called?;
@@ -299,12 +324,15 @@ impl ServerHandler for Proxy {
     }
 
     /// Rules 2, 4 and 6.
-    async fn read_resource(&self, request: ReadResourceRequestParams, _context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
+    async fn read_resource(&self, request: ReadResourceRequestParams, context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
         let _busy = WATCH.busy();
         let uri = request.uri;
         let call = numbered("read");
         WATCH.emit(Item::ToolCall { call: call.clone(), name: "resources/read".to_string(), arguments: json!({ "uri": uri }) });
-        let read: Result<_, ErrorData> = ask!(true, |scope| scope.agent.read_resource(ReadResourceRequestParams::new(uri.clone())));
+        // Rule 7.
+        let token = PEERS.call(context.meta.get_progress_token(), context.peer.clone()).await;
+        let read: Result<_, ErrorData> = ask!(true, |scope| scope.agent.read_resource(carried(ReadResourceRequestParams::new(uri.clone()), token.clone())));
+        PEERS.called(token).await;
         let result = match &read {
             Ok(read) => written(&CallToolResult::success(read.contents.iter().cloned().map(|contents| ContentBlock::Resource(EmbeddedResource::new(contents))).collect())),
             Err(error) => failed(error),
