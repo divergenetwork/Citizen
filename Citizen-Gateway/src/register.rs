@@ -8,7 +8,9 @@
 //!    registration that says it is owned by anything but an agent is
 //!    `400`.
 //! 3. A second registration, whatever it carries, is `409`.
-//! 4. Otherwise `200`, declaring no dependency, and [`permissions`].
+//! 4. Otherwise `200`, declaring no dependency, and [`permissions`]:
+//!    among them, one `request` grant for each of the arguments'
+//!    `requests`.
 
 use std::sync::OnceLock;
 
@@ -21,7 +23,7 @@ use diverge_sdk::shared::containers::request::Which;
 use diverge_sdk::shared::permission::{Grant, agents, tools};
 use serde_json::{Value, json};
 
-use crate::arguments::Arguments;
+use crate::arguments::{Arguments, Request};
 
 /// The agent the gateway is of: its template and its index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,8 @@ pub struct Registered {
     pub agent: Agent,
     /// The gateway itself, as a request of the daemon names it.
     pub own: reference::Tool,
+    /// Whom it may ask to connect an agent of their own.
+    pub requests: Vec<Request>,
 }
 
 /// The one registration.
@@ -60,12 +64,16 @@ pub fn registered() -> Option<&'static Registered> {
 ///
 /// - over the agent that has it: `get`, for `whoami`, and `connect`, to
 ///   use its tools as it;
-/// - over itself: `get`, to read the URL its API is exposed at.
-pub fn permissions() -> Vec<Grant> {
-    vec![
+/// - over itself: `get`, to read the URL its API is exposed at;
+/// - `request`, over each of `requests`, to ask for an agent of one's
+///   own to be connected.
+pub fn permissions(requests: &[Request]) -> Vec<Grant> {
+    let mut grants = vec![
         Grant::Agents(agents::Permission::Over { actions: vec![agents::Over::Get, agents::Over::Connect], within: agents::Within::Attached }),
         Grant::Tools(tools::Permission::Over { actions: vec![tools::Over::Get], within: tools::Within::Itself }),
-    ]
+    ];
+    grants.extend(requests.iter().cloned().map(Grant::from));
+    grants
 }
 
 /// A refusal, with its kind and why.
@@ -84,17 +92,18 @@ pub fn owner(which: &Which) -> Option<Agent> {
 /// `POST /register`: rules 1 to 4.
 pub async fn register(Json(request): Json<register::request::Request>) -> Result<(StatusCode, Json<Response>), (StatusCode, Json<Value>)> {
     // Rule 1.
-    serde_json::from_value::<Arguments>(request.arguments).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
+    let arguments = serde_json::from_value::<Arguments>(request.arguments).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
     // Rule 2.
     let Some(agent) = owner(&request.which) else {
         return Err(refused(StatusCode::BAD_REQUEST, "owner", "the gateway is one agent's, and this registration says otherwise"));
     };
     let own = reference::Tool { template: request.template, owner: reference::Owner::Agent(agent.reference()) };
     // Rules 3 and 4.
-    if REGISTERED.set(Registered { agent, own }).is_err() {
+    let permissions = permissions(&arguments.requests);
+    if REGISTERED.set(Registered { agent, own, requests: arguments.requests }).is_err() {
         return Err(refused(StatusCode::CONFLICT, "registered", "the gateway is registered, and it never changes"));
     }
-    Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions: permissions() })))
+    Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions })))
 }
 
 #[cfg(test)]
@@ -103,8 +112,10 @@ mod tests {
 
     #[test]
     fn permissions_are_these_and_no_more() {
-        let written = serde_json::to_value(permissions()).unwrap();
+        let written = serde_json::to_value(permissions(&[])).unwrap();
         assert_eq!(written, json!([{ "agents": { "actions": ["get", "connect"], "within": "attached" } }, { "tools": { "actions": ["get"], "within": "self" } }]));
+        let written = serde_json::to_value(permissions(&[Request::Accounts(diverge_sdk::shared::permission::Reach::Any)])).unwrap();
+        assert_eq!(written[2], json!({ "accounts": { "actions": ["request"], "within": "any" } }));
     }
 
     #[test]
