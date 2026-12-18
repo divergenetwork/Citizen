@@ -310,7 +310,7 @@
 
 Where your own agent connects to its Citizen. Every Citizen agent has a gateway of its own, with a
 public URL and a key; you never give it to an agent yourself. Everything about setting it up is on
-the Citizen agent's page.
+the Citizen agent's page. Its one argument, `requests`, is the Citizen's own, passed on.
 
 ## Using it
 
@@ -329,14 +329,22 @@ diverge run tools api "{\"tool\":$TOOL,\"method\":\"GET\",\"path\":\"/api/key\",
 Only a person's account allowed to use the gateway's API gets either: no agent, tool or public
 caller does. Anyone with the URL and the key acts as the Citizen agent.
 
+**It also hands them out, once.** Until an agent has connected, it makes one request of whom
+`requests` reaches, holding the URL and the key to paste into an agent. **Whoever it reaches can act
+as the Citizen agent.** The first connection with the key withdraws it for good.
+
+The agent's tools' notifications reach your agent on every MCP version it speaks: list changes on a
+`subscriptions/listen` stream or its session, and a call's progress on that call.
+
 ## What it is allowed to do
 
-It asks to use its own agent's tools as that agent, to read that agent's record, and to read its own
-public URL. It reaches no other agent.
+It asks to use its own agent's tools as that agent, to read that agent's record, to read its own
+public URL, and to make requests of whom `requests` reaches. It reaches no other agent.
 
 ## What it keeps
 
-The key, and the messages your agent has not opened, until the Citizen agent is deleted.
+The key, whether an agent has ever connected, and the messages your agent has not opened, until the
+Citizen agent is deleted.
 
 ## Source
 

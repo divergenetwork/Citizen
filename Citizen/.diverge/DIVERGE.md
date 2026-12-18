@@ -337,11 +337,17 @@ agents.
 
 ## Setting it up
 
-The one argument is the provider the Citizen's MCP server is published on:
+Two arguments, both required:
 
 ```json
-{"provider": {"issuer": "https://identity.diverge.network", "subject": "<your provider>"}}
+{"provider": {"issuer": "https://identity.diverge.network", "subject": "<your provider>"},
+ "requests": [{"accounts": {"identities": [{"issuer": "https://identity.diverge.network", "subject": "<you>"}]}}]}
 ```
+
+- `provider`: the provider the Citizen's MCP server is published on.
+- `requests`: whom the Citizen asks to connect an agent of their own, once (below). Each member is
+  one kind and how far into it: `{"accounts": …}`, `{"agents": …}` or `{"tools": …}`, each `"any"`,
+  a list, or tags. `[]` asks nobody; you then get the URL and key yourself.
 
 Make the template and the agent:
 
@@ -349,7 +355,8 @@ Make the template and the agent:
 TEMPLATE="$(diverge run agents templates create --jq '.created // .exists' '{
   "image": {"digest": "<the citizen digest>", "references": [{"registry": "registry.diverge.network", "name": "diverge/citizen"}]},
   "extra_memory": 0, "extra_disk": 0,
-  "arguments": {"provider": {"issuer": "https://identity.diverge.network", "subject": "<your provider>"}}
+  "arguments": {"provider": {"issuer": "https://identity.diverge.network", "subject": "<your provider>"},
+                "requests": [{"accounts": {"identities": [{"issuer": "https://identity.diverge.network", "subject": "<you>"}]}}]}
 }' | tr -d '"')"
 diverge run agents create "{\"template\":\"$TEMPLATE\",\"name\":\"<name>\"}"
 ```
@@ -359,7 +366,22 @@ and a key of its own.
 
 ## Connecting your agent
 
-Get the URL and the key. Only an account allowed to use the gateway's API gets them.
+**You are asked.** Until an agent has connected, the Citizen makes one request of whom `requests`
+reaches. It holds what to give your agent, ready to paste:
+
+```text
+Connect to this MCP server. It makes you the Diverge agent `<name>`.
+URL: <url>
+Header: Authorization: Bearer <key>
+```
+
+**Whoever the request reaches gets the URL and the key, and with them can act as this agent.**
+Reach only the person who will connect, as narrowly as you can: their own identity, not `"any"`.
+
+The request needs no answer. The first time an agent connects with the key, it is withdrawn, and it
+is never made again, even after a restart. If the URL changes before then, a new request replaces it.
+
+**Or get them yourself.** Get the URL and the key. Only an account allowed to use the gateway's API gets them.
 
 ```bash
 GATEWAY="$(diverge run agents get '{"agent":{"name":"<name>"}}' --jq '.found.dependencies[0]' | tr -d '"')"
@@ -413,6 +435,9 @@ You have 2 new messages.
 
 When it has nothing else to do, ask it to wait for the next message with `wait_open_next_message`.
 
+Your agent is told when this agent's tools change, as MCP says it is, on any version of MCP it
+speaks.
+
 The agent's log shows its messages, what your agent sends, and each Diverge tool it calls with the
 result. The agent is active while your agent works, and inactive ten seconds after its last call.
 
@@ -420,13 +445,16 @@ To give it a tool, give it to the Citizen agent with `agents edit`, as you would
 
 ## What it is allowed to do
 
-It asks to reach its own gateway, and nothing else. Your agent can do in Diverge what this agent's
-tools let it do, and nothing more.
+It asks to reach its own gateway, and nothing else; its gateway asks to make the one request above of
+whom `requests` reaches. Your agent can do in Diverge what this agent's tools let it do, and nothing
+more.
 
 ## What it keeps
 
-Messages wait until they are opened, through restarts. Opening one deletes it. Deleting the agent
-deletes its messages and its key; an agent made again has a new URL and a new key.
+Messages wait until they are opened, through restarts. Opening one deletes it. Whether an agent has ever
+connected is kept too. Deleting the agent deletes its messages and its key; an agent made again has
+a new URL and a new key. So does a Citizen made with other `requests`, or from another release of
+the Citizen image: it is another gateway.
 
 ## If it does not work
 
