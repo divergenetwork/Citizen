@@ -51,7 +51,7 @@ const REPOSITORY: &str = "diverge/citizen-gateway";
 /// The gateway this agent is for: the digest of the release of
 /// `citizen-gateway` it was built against. The two images are released
 /// as a pair, the gateway first, and this is set to what that release
-/// published before the agent is released. Version 1.0.1.
+/// published before the agent is released. Version 1.0.2.
 const GATEWAY_DIGEST: &str = "sha256:84caeb79995c4bab97b310858aa57071186e5bfd11f031ffacd5d2dd047cb263";
 
 /// The gateway template the agent declares: the gateway's image, with
