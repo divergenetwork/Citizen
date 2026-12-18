@@ -5,7 +5,7 @@ name = "citizen"
 publish = false
 # The image's version: what a release tags it with. The two images are
 # released apart, so each has its own.
-version = "1.0.1"
+version = "1.0.2"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
