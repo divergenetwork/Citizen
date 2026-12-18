@@ -31,7 +31,7 @@ use diverge_sdk::shared::permission::{Grant, tools};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::arguments::Arguments;
+use crate::arguments::{Arguments, Request};
 
 /// The agent's gateway, as the daemon's requests name it, kept at the
 /// one registration.
@@ -55,17 +55,18 @@ const REPOSITORY: &str = "diverge/citizen-gateway";
 const GATEWAY_DIGEST: &str = "sha256:11c6b3ad5513d74da085ff4b316b7b478728529587c1b9432d8b253837211205";
 
 /// The gateway template the agent declares: the gateway's image, with
-/// nothing beyond what it needs, no mount, no arguments, and its API
-/// exposed on `provider` at the path the daemon derives, which is each
-/// agent's own. Every Citizen agent naming the same provider declares
-/// the same template, and each has its own gateway of it.
-pub fn gateway(provider: Identity) -> Template {
+/// nothing beyond what it needs, no mount, the agent's `requests` as its
+/// arguments, and its API exposed on `provider` at the path the daemon
+/// derives, which is each agent's own. Every Citizen agent naming the
+/// same provider and requests declares the same template, and each has
+/// its own gateway of it.
+pub fn gateway(provider: Identity, requests: &[Request]) -> Template {
     let image = Image { digest: GATEWAY_DIGEST.to_string(), references: vec![Reference { registry: REGISTRY.to_string(), name: REPOSITORY.to_string() }] };
     Template {
         image,
         extra_memory: 0,
         extra_disk: 0,
-        arguments: json!({}),
+        arguments: json!({ "requests": requests }),
         provider: None,
         fuse_file_mounts: Vec::new(),
         fuse_directory_mounts: Vec::new(),
@@ -101,7 +102,7 @@ pub async fn register(Json(request): Json<register::request::Request>) -> Result
         return Err(refused(StatusCode::BAD_REQUEST, "which", "an agent is registered with its index"));
     };
     // Rule 2.
-    let template = gateway(arguments.provider);
+    let template = gateway(arguments.provider, &arguments.requests);
     let id = id(&template).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
     let own = reference::Agent::TemplateIndex { template: request.template, index };
     // Rule 3.
@@ -121,9 +122,11 @@ mod tests {
     #[test]
     fn the_gateway_is_exposed_on_the_provider_with_no_path() {
         let provider = Identity { issuer: "https://identity.diverge.network".into(), subject: "ronald.provider".into() };
-        let written = serde_json::to_value(gateway(provider)).unwrap();
+        let written = serde_json::to_value(gateway(provider.clone(), &[])).unwrap();
         assert_eq!(written["expose"], json!([{ "door": "api", "provider": { "issuer": "https://identity.diverge.network", "subject": "ronald.provider" } }]));
-        assert_eq!(written["arguments"], json!({}));
+        assert_eq!(written["arguments"], json!({ "requests": [] }));
+        let written = serde_json::to_value(gateway(provider, &[Request::Accounts(diverge_sdk::shared::permission::Reach::Any)])).unwrap();
+        assert_eq!(written["arguments"], json!({ "requests": [{ "accounts": "any" }] }));
         assert_eq!(written["image"]["references"], json!([{ "registry": "registry.diverge.network", "name": "diverge/citizen-gateway" }]));
     }
 
