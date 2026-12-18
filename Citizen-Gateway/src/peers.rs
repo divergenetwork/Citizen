@@ -29,6 +29,7 @@ use std::sync::LazyLock;
 use rmcp::RoleServer;
 use rmcp::model::{ProgressToken, ServerNotification};
 use rmcp::service::{Peer, SubscriptionSendError, SubscriptionSink};
+use rmcp::transport::streamable_http_server::session::SessionId;
 use tokio::sync::Mutex;
 
 /// Every session, listen stream and call in flight of the gateway's
@@ -43,7 +44,8 @@ pub struct Peers {
 
 #[derive(Default)]
 struct Registry {
-    peers: HashMap<u64, Peer<RoleServer>>,
+    /// Each session's peer, with the session's id, to close it by.
+    peers: HashMap<u64, (Peer<RoleServer>, Option<SessionId>)>,
     sinks: HashMap<u64, SubscriptionSink>,
     calls: HashMap<ProgressToken, Peer<RoleServer>>,
     next: u64,
@@ -58,12 +60,27 @@ impl Registry {
 }
 
 impl Peers {
-    /// A session's peer, once it has initialized: rules 1 and 3.
-    pub async fn insert(&self, peer: Peer<RoleServer>) {
+    /// A session's peer, once it has initialized, with the session's id:
+    /// rules 1 and 3.
+    pub async fn insert(&self, peer: Peer<RoleServer>, session: Option<SessionId>) {
         let mut registry = self.inner.lock().await;
-        registry.peers.retain(|_, held| !held.is_transport_closed());
+        registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
         let id = registry.mint();
-        registry.peers.insert(id, peer);
+        registry.peers.insert(id, (peer, session));
+    }
+
+    /// Whether anyone listens: a session whose transport is open, or a
+    /// listen stream. Sessions closed are dropped.
+    pub async fn listened(&self) -> bool {
+        let mut registry = self.inner.lock().await;
+        registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
+        !registry.peers.is_empty() || !registry.sinks.is_empty()
+    }
+
+    /// Every session let go of, for its notifications ended: their ids, to
+    /// close them by, so that their clients connect again.
+    pub async fn drop_sessions(&self) -> Vec<SessionId> {
+        self.inner.lock().await.peers.drain().filter_map(|(_, (_, session))| session).collect()
     }
 
     /// A listen stream's sink: its id, to let it go by when the stream
@@ -80,10 +97,6 @@ impl Peers {
         self.inner.lock().await.sinks.remove(&id);
     }
 
-    /// Whether any listen stream is open.
-    pub async fn listening(&self) -> bool {
-        !self.inner.lock().await.sinks.is_empty()
-    }
 
     /// A call or read in flight, its progress sent to its own request
     /// until it ends: rule 5. Nothing is registered without a token.
@@ -112,8 +125,8 @@ impl Peers {
                 let _ = peer.send_notification(notification).await;
                 return;
             }
-            registry.peers.retain(|_, held| !held.is_transport_closed());
-            let peers: Vec<(u64, Peer<RoleServer>)> = registry.peers.iter().map(|(id, peer)| (*id, peer.clone())).collect();
+            registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
+            let peers: Vec<(u64, Peer<RoleServer>)> = registry.peers.iter().map(|(id, (peer, _))| (*id, peer.clone())).collect();
             let sinks: Vec<(u64, SubscriptionSink)> = registry.sinks.iter().map(|(id, sink)| (*id, sink.clone())).collect();
             (peers, sinks)
         };

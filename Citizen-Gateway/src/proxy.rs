@@ -11,10 +11,21 @@
 //!    with success is the first connection, which ends the request for
 //!    one ([`asked`](crate::asked)).
 //! 2. **The regular tools and resources are the agent's**, as the daemon
-//!    serves them to it, asked for over one connect scope on the agent:
-//!    opened at the first request that needs it, or by a listen stream,
-//!    shared by every session, and closed once [`IDLE`] has passed with
-//!    no request and no listen stream open.
+//!    serves them to it, asked for over one connect scope on the agent,
+//!    shared by every session. Its notifications are linked to the
+//!    outside agent's, whatever MCP version each outside client speaks:
+//!    - **An outside client that listens opens the scope**, where none is
+//!      open: a session of 2025-11-25 or before as it initializes, and a
+//!      `subscriptions/listen` stream of 2026-07-28 as it opens. Where
+//!      the scope cannot be opened, the initialize or the listen fails,
+//!      saying why, and the client may try again.
+//!    - **The scope ending ends every outside listener**: each listen
+//!      stream fails, and each session is closed. A client that connects
+//!      again opens a new scope, so nothing is heard on a scope that is
+//!      gone.
+//!    - **With no outside listener**, the scope is closed once [`IDLE`]
+//!      has passed with no request. A request opens it where none is.
+//!
 //!    While it is open the agent's container is held up. A scope found
 //!    gone is opened again: a list or a read once more on a new one, a
 //!    call never.
@@ -56,8 +67,13 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, EmbeddedResource, Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
     ReadResourceResponse, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
+use rmcp::model::{InitializeRequestParams, InitializeResult};
 use rmcp::service::{NotificationContext, RequestContext, SubscriptionContext};
-use tokio::sync::Mutex;
+use rmcp::transport::common::http_header::HEADER_SESSION_ID;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::{SessionId, SessionManager as _};
+use std::sync::OnceLock;
+use tokio::sync::{Mutex, watch};
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
@@ -87,14 +103,21 @@ struct Scope {
     agent: connect::client::execute::ExecuteHandle,
     /// When it last answered a request.
     used: Mutex<Instant>,
+    /// Turned `true` when it ends, which ends every listen stream on it.
+    ended: watch::Sender<bool>,
 }
+
+/// The outside sessions, to close them by when the scope ends (rule 2).
+static SESSIONS: OnceLock<Arc<LocalSessionManager>> = OnceLock::new();
 
 /// The open scope.
 static SCOPE: tokio::sync::Mutex<Option<Arc<Scope>>> = tokio::sync::Mutex::const_new(None);
 
 /// The routes: the server at [`PATH`] and beneath it, behind rule 1.
 pub fn routes() -> Router {
-    let served = StreamableHttpService::new(|| Ok(Proxy), crate::sessions(), StreamableHttpServerConfig::default());
+    let sessions = crate::sessions();
+    let _ = SESSIONS.set(Arc::clone(&sessions));
+    let served = StreamableHttpService::new(|| Ok(Proxy), sessions, StreamableHttpServerConfig::default());
     Router::new().nest_service(PATH, served).layer(axum::middleware::from_fn(keyed))
 }
 
@@ -122,7 +145,8 @@ async fn keyed(request: Request, next: Next) -> Response {
     }
 }
 
-/// Rule 2: the scope let go of, where it is still the one open.
+/// Rule 2: the scope let go of, where it is still the one open, and
+/// every listen stream on it ended.
 async fn gone(scope: &Arc<Scope>) {
     {
         let mut held = SCOPE.lock().await;
@@ -130,6 +154,7 @@ async fn gone(scope: &Arc<Scope>) {
             *held = None;
         }
     }
+    scope.ended.send_replace(true);
     let _ = scope.agent.disconnect().await;
 }
 
@@ -150,7 +175,7 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
             return Err(ErrorData::internal_error(format!("the agent could not be connected to: {error}"), None));
         }
     };
-    let scope = Arc::new(Scope { agent, used: Mutex::new(Instant::now()) });
+    let scope = Arc::new(Scope { agent, used: Mutex::new(Instant::now()), ended: watch::Sender::new(false) });
     *held = Some(Arc::clone(&scope));
     tokio::spawn(notified(Arc::clone(&scope)));
     tokio::spawn(reaped(Arc::clone(&scope)));
@@ -165,9 +190,15 @@ async fn notified(scope: Arc<Scope>) {
             PEERS.broadcast(notification).await;
         }
     }
-    // The notifications ended, which is the scope's end or its fault:
-    // the next request opens another.
+    // The notifications ended, which is the scope's end or its fault.
+    // Every outside listener ends with it, and connects again on a new
+    // one; a request opens another.
     gone(&scope).await;
+    if let Some(sessions) = SESSIONS.get() {
+        for session in PEERS.drop_sessions().await {
+            let _ = sessions.close_session(&session).await;
+        }
+    }
 }
 
 /// Rule 2: the scope closed once it has gone [`IDLE`].
@@ -178,7 +209,7 @@ async fn reaped(scope: Arc<Scope>) {
         if !held {
             return;
         }
-        if scope.used.lock().await.elapsed() >= IDLE && !PEERS.listening().await {
+        if scope.used.lock().await.elapsed() >= IDLE && !PEERS.listened().await {
             gone(&scope).await;
             return;
         }
@@ -251,9 +282,28 @@ impl ServerHandler for Proxy {
             .with_instructions(INSTRUCTIONS)
     }
 
-    /// Rule 7: the session, kept for the agent's notifications.
+    /// Rule 2: a session of 2025-11-25 or before listens from the moment
+    /// it initializes, so the scope is opened for it first; where it cannot
+    /// be, the initialize fails, saying why.
+    async fn initialize(&self, request: InitializeRequestParams, context: RequestContext<RoleServer>) -> Result<InitializeResult, ErrorData> {
+        upstream().await?;
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
+    /// Rules 2 and 7: the session, kept for the agent's notifications, by
+    /// its id, to be closed when the scope ends.
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        PEERS.insert(context.peer).await;
+        let session = context.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.headers.get(HEADER_SESSION_ID)).and_then(|value| value.to_str().ok()).map(SessionId::from);
+        PEERS.insert(context.peer, session.clone()).await;
+        // The scope may have ended between the initialize and now: it is
+        // opened again, and where it cannot be, the session is closed, as
+        // it would have been had it ended a moment later.
+        if upstream().await.is_err()
+            && let (Some(sessions), Some(session)) = (SESSIONS.get(), session)
+        {
+            let _ = sessions.close_session(&session).await;
+        }
     }
 
     /// Rule 7: a client of 2026-07-28 hears the agent's notifications on
@@ -264,17 +314,19 @@ impl ServerHandler for Proxy {
         Some(requested.clone())
     }
 
-    /// Rules 2 and 7: one listen stream, for as long as it is open. It
-    /// opens the scope, so there is something to hear before the first
-    /// call, and keeps it open.
+    /// Rules 2 and 7: one listen stream, on the scope it opens or finds
+    /// open, for as long as both are. Where the scope cannot be opened,
+    /// the listen fails; where it ends, the listen stream does.
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let scope = upstream().await?;
+        let mut ended = scope.ended.subscribe();
         let id = PEERS.listen(context.sink().clone()).await;
-        if let Err(error) = upstream().await {
-            eprintln!("mcp: a listen stream opened, and the agent could not be connected to: {}", error.message);
-        }
-        context.cancelled().await;
+        let outcome = tokio::select! {
+            () = context.cancelled() => Ok(()),
+            _ = ended.wait_for(|ended| *ended) => Err(ErrorData::internal_error("the agent's notifications ended: listen again", None)),
+        };
         PEERS.unlisten(id).await;
-        Ok(())
+        outcome
     }
 
     /// Rules 2, 3 and 6.
