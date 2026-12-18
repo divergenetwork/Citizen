@@ -10,6 +10,7 @@
 //! Schema of its arguments.
 
 mod api;
+mod asked;
 mod arguments;
 mod caller;
 mod daemon;

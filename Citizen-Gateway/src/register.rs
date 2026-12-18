@@ -103,6 +103,7 @@ pub async fn register(Json(request): Json<register::request::Request>) -> Result
     if REGISTERED.set(Registered { agent, own, requests: arguments.requests }).is_err() {
         return Err(refused(StatusCode::CONFLICT, "registered", "the gateway is registered, and it never changes"));
     }
+    tokio::spawn(crate::asked::run());
     Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions })))
 }
 

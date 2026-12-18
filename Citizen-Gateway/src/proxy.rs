@@ -7,7 +7,9 @@
 //!
 //! 1. **Every request carries `Authorization: Bearer <key>`**, the
 //!    gateway's key. One with none, or another, is `401`, before
-//!    anything of MCP is read.
+//!    anything of MCP is read. The first with the key that is answered
+//!    with success is the first connection, which ends the request for
+//!    one ([`asked`](crate::asked)).
 //! 2. **The regular tools and resources are the agent's**, as the daemon
 //!    serves them to it, asked for over one connect scope on the agent:
 //!    opened at the first request that needs it, or by a listen stream,
@@ -108,7 +110,13 @@ async fn keyed(request: Request, next: Next) -> Response {
         return turned_away(StatusCode::UNAUTHORIZED, "this MCP server takes the gateway's key: send `Authorization: Bearer <key>`");
     };
     match STORE.key().await {
-        Ok(key) if caller::keyed(&given, &key) => next.run(request).await,
+        Ok(key) if caller::keyed(&given, &key) => {
+            let response = next.run(request).await;
+            if response.status().is_success() {
+                crate::asked::connected().await;
+            }
+            response
+        }
         Ok(_) => turned_away(StatusCode::UNAUTHORIZED, "that is not the gateway's key"),
         Err(why) => turned_away(StatusCode::SERVICE_UNAVAILABLE, &format!("the key could not be read: {why}")),
     }

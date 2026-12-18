@@ -14,11 +14,13 @@
 //!    list, and its content as it came.
 //! 3. **A message taken is deleted** in the same statement that reads
 //!    it: once opened, it is gone.
+//! 4. **The first connection** of an outside agent whose key was right
+//!    is recorded once, when it happened, and never changes: after it,
+//!    nobody is asked to connect one again.
 //!
 //! A test keeps the same in memory ([`Store::memory`]).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use diverge_sdk::container_proxy::inside::Scope;
@@ -27,13 +29,14 @@ use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::daemon;
 
 /// The tables, made on first use.
-const CREATE: [&str; 2] = [
+const CREATE: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS citizen_key (one boolean PRIMARY KEY DEFAULT true CHECK (one), key text NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS citizen_connected (one boolean PRIMARY KEY DEFAULT true CHECK (one), at timestamptz NOT NULL DEFAULT now())",
     "CREATE TABLE IF NOT EXISTS citizen_messages (id bigserial PRIMARY KEY, key text NOT NULL, received timestamptz NOT NULL DEFAULT now(), parts jsonb NOT NULL, content jsonb NOT NULL)",
 ];
 
@@ -65,6 +68,7 @@ pub struct Listed {
 #[derive(Debug, Default)]
 pub struct Memory {
     key: Option<String>,
+    connected: bool,
     last: i64,
     messages: BTreeMap<i64, (Stored, Value)>,
 }
@@ -110,11 +114,6 @@ async fn made() -> Result<String, String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// What a lock poisoned says.
-fn poisoned<T>(_: T) -> String {
-    "the memory store's lock is poisoned".to_string()
-}
-
 impl Store {
     /// A store in memory, empty.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -138,9 +137,29 @@ impl Store {
             }
             Store::Memory(memory) => {
                 let made = made().await.unwrap_or_else(|_| "0".repeat(64));
-                let mut memory = memory.lock().map_err(poisoned)?;
+                let mut memory = memory.lock().await;
                 Ok(memory.key.get_or_insert(made).clone())
             }
+        }
+    }
+
+    /// Rule 4: whether an outside agent has ever connected with the key.
+    pub async fn connected(&self) -> Result<bool, String> {
+        match self {
+            Store::Postgres => sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM citizen_connected)").fetch_one(pool().await?).await.map_err(|error| error.to_string()),
+            Store::Memory(memory) => Ok(memory.lock().await.connected),
+        }
+    }
+
+    /// Rule 4: an outside agent connected with the key. Whether this is
+    /// the first time.
+    pub async fn connect(&self) -> Result<bool, String> {
+        match self {
+            Store::Postgres => {
+                let made = sqlx::query("INSERT INTO citizen_connected DEFAULT VALUES ON CONFLICT DO NOTHING").execute(pool().await?).await.map_err(|error| error.to_string())?;
+                Ok(made.rows_affected() == 1)
+            }
+            Store::Memory(memory) => Ok(!std::mem::replace(&mut memory.lock().await.connected, true)),
         }
     }
 
@@ -158,7 +177,7 @@ impl Store {
                 Ok(Stored { id, key: key.to_string(), received, content: content.to_vec() })
             }
             Store::Memory(memory) => {
-                let mut memory = memory.lock().map_err(poisoned)?;
+                let mut memory = memory.lock().await;
                 memory.last += 1;
                 let message = Stored { id: memory.last, key: key.to_string(), received: Utc::now(), content: content.to_vec() };
                 memory.messages.insert(message.id, (message.clone(), parts.clone()));
@@ -175,7 +194,7 @@ impl Store {
                 Ok(rows.into_iter().map(|(id, received, Json(parts))| Listed { id, received, parts }).collect())
             }
             Store::Memory(memory) => {
-                let memory = memory.lock().map_err(poisoned)?;
+                let memory = memory.lock().await;
                 Ok(memory.messages.values().map(|(message, parts)| Listed { id: message.id, received: message.received, parts: parts.clone() }).collect())
             }
         }
@@ -189,7 +208,7 @@ impl Store {
                 let row: Option<Row> = sqlx::query_as("DELETE FROM citizen_messages WHERE id = $1 RETURNING id, key, received, content").bind(id).fetch_optional(pool().await?).await.map_err(|error| error.to_string())?;
                 Ok(row.map(stored))
             }
-            Store::Memory(memory) => Ok(memory.lock().map_err(poisoned)?.messages.remove(&id).map(|(message, _)| message)),
+            Store::Memory(memory) => Ok(memory.lock().await.messages.remove(&id).map(|(message, _)| message)),
         }
     }
 
@@ -203,7 +222,7 @@ impl Store {
                     .map_err(|error| error.to_string())?;
                 Ok(row.map(stored))
             }
-            Store::Memory(memory) => Ok(memory.lock().map_err(poisoned)?.messages.pop_first().map(|(_, (message, _))| message)),
+            Store::Memory(memory) => Ok(memory.lock().await.messages.pop_first().map(|(_, (message, _))| message)),
         }
     }
 }
