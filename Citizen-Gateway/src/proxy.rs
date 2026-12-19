@@ -46,6 +46,13 @@
 //!    `subscriptions/listen` stream of 2026-07-28; progress reaches the
 //!    call it is about, whose `progressToken` is carried to the agent's
 //!    tool ([`peers`]).
+//! 8. **The scope holds the agent's lists of tools and of resources**,
+//!    each listed once and kept, so that a client's list is answered at
+//!    once however long the agent's tools take to be asked. Each is
+//!    listed as the scope opens. When the agent's tools say a list
+//!    changed, it is listed again first, and the change is said to the
+//!    outside agent only once the new list is held. A list that could not
+//!    be listed again is held by none, and the next client's list asks.
 //!
 //! [`peers`]: crate::peers
 //!
@@ -65,7 +72,7 @@ use diverge_sdk::provider::endpoints::containers::client::UnaryError;
 use futures_util::StreamExt as _;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, EmbeddedResource, Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, SubscriptionFilter,
+    ReadResourceResponse, Resource, ServerCapabilities, ServerConfig, ServerNotification, SubscriptionFilter, Tool,
 };
 use rmcp::model::{InitializeRequestParams, InitializeResult};
 use rmcp::service::{NotificationContext, RequestContext, SubscriptionContext};
@@ -105,6 +112,36 @@ struct Scope {
     used: Mutex<Instant>,
     /// Turned `true` when it ends, which ends every listen stream on it.
     ended: watch::Sender<bool>,
+    /// The agent's tools, as last listed on this scope: rule 8.
+    tools: Mutex<Option<Vec<Tool>>>,
+    /// The agent's resources, as last listed on this scope: rule 8.
+    resources: Mutex<Option<Vec<Resource>>>,
+}
+
+/// Rule 8: the scope's tools listed again. Where they cannot be, the
+/// scope holds none, and the next list asks.
+async fn refresh_tools(scope: &Scope) {
+    let mut held = scope.tools.lock().await;
+    *held = match scope.agent.list_tools(None).await {
+        Ok(listed) => Some(listed.tools),
+        Err(error) => {
+            eprintln!("mcp: the agent's tools could not be listed again: {error}");
+            None
+        }
+    };
+}
+
+/// Rule 8: the scope's resources listed again; none held where they
+/// cannot be.
+async fn refresh_resources(scope: &Scope) {
+    let mut held = scope.resources.lock().await;
+    *held = match scope.agent.list_resources(None).await {
+        Ok(listed) => Some(listed.resources),
+        Err(error) => {
+            eprintln!("mcp: the agent's resources could not be listed again: {error}");
+            None
+        }
+    };
 }
 
 /// The outside sessions, to close them by when the scope ends (rule 2).
@@ -175,8 +212,15 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
             return Err(ErrorData::internal_error(format!("the agent could not be connected to: {error}"), None));
         }
     };
-    let scope = Arc::new(Scope { agent, used: Mutex::new(Instant::now()), ended: watch::Sender::new(false) });
+    let scope = Arc::new(Scope { agent, used: Mutex::new(Instant::now()), ended: watch::Sender::new(false), tools: Mutex::new(None), resources: Mutex::new(None) });
     *held = Some(Arc::clone(&scope));
+    // Rule 8: the lists made ready before anyone asks.
+    tokio::spawn({
+        let scope = Arc::clone(&scope);
+        async move {
+            tokio::join!(refresh_tools(&scope), refresh_resources(&scope));
+        }
+    });
     tokio::spawn(notified(Arc::clone(&scope)));
     tokio::spawn(reaped(Arc::clone(&scope)));
     Ok(scope)
@@ -187,7 +231,26 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
 async fn notified(scope: Arc<Scope>) {
     if let Ok(mut notifications) = scope.agent.notifications().await {
         while let Some(Ok(notification)) = notifications.next().await {
-            PEERS.broadcast(notification).await;
+            match notification {
+                // Rule 8: the list is listed again first, and the change
+                // said once it is held, so that every client's next list
+                // is answered at once.
+                ServerNotification::ToolListChangedNotification(_) => {
+                    let scope = Arc::clone(&scope);
+                    tokio::spawn(async move {
+                        refresh_tools(&scope).await;
+                        PEERS.broadcast(notification).await;
+                    });
+                }
+                ServerNotification::ResourceListChangedNotification(_) => {
+                    let scope = Arc::clone(&scope);
+                    tokio::spawn(async move {
+                        refresh_resources(&scope).await;
+                        PEERS.broadcast(notification).await;
+                    });
+                }
+                notification => PEERS.broadcast(notification).await,
+            }
         }
     }
     // The notifications ended, which is the scope's end or its fault.
@@ -236,6 +299,32 @@ macro_rules! ask {
             }
         }
     }};
+}
+
+/// Rule 8: the agent's tools, as the scope holds them; listed, once,
+/// where it holds none. Lists asked for meanwhile wait for that one.
+async fn tools() -> Result<Vec<Tool>, ErrorData> {
+    let scope = upstream().await?;
+    let mut held = scope.tools.lock().await;
+    if let Some(tools) = held.as_ref() {
+        return Ok(tools.clone());
+    }
+    let listed: ListToolsResult = ask!(true, |scope| scope.agent.list_tools(None))?;
+    *held = Some(listed.tools.clone());
+    Ok(listed.tools)
+}
+
+/// Rule 8: the agent's resources, as the scope holds them; listed, once,
+/// where it holds none.
+async fn resources() -> Result<Vec<Resource>, ErrorData> {
+    let scope = upstream().await?;
+    let mut held = scope.resources.lock().await;
+    if let Some(resources) = held.as_ref() {
+        return Ok(resources.clone());
+    }
+    let listed: ListResourcesResult = ask!(true, |scope| scope.agent.list_resources(None))?;
+    *held = Some(listed.resources.clone());
+    Ok(listed.resources)
 }
 
 /// Rule 7: the outside agent's `progressToken`, and nothing else of
@@ -332,9 +421,8 @@ impl ServerHandler for Proxy {
     /// Rules 2, 3 and 6.
     async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
         let _busy = WATCH.busy();
-        let listed: Result<ListToolsResult, ErrorData> = ask!(true, |scope| scope.agent.list_tools(None));
-        let mut tools = match listed {
-            Ok(listed) => listed.tools,
+        let mut tools = match tools().await {
+            Ok(tools) => tools,
             // The gateway's own tools all the same: the messages are
             // there whether or not the agent's tools are.
             Err(error) => {
@@ -375,7 +463,7 @@ impl ServerHandler for Proxy {
     /// Rules 2 and 6.
     async fn list_resources(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
         let _busy = WATCH.busy();
-        ask!(true, |scope| scope.agent.list_resources(None))
+        Ok(ListResourcesResult::with_all_items(resources().await?))
     }
 
     /// There are no resource templates: the daemon carries none.
