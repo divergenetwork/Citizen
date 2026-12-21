@@ -120,7 +120,7 @@ pub async fn run() {
             tokio::select! {
                 () = CONNECTED.notified() => break Ended::Connected,
                 frame = said.next() => match frame {
-                    Some(Ok(create::server::response::Frame::Created(_) | create::server::response::Frame::Delivered(_) | create::server::response::Frame::Responded(_))) => {}
+                    Some(Ok(create::server::response::Frame::Created(_) | create::server::response::Frame::Responded(_))) => {}
                     _ => break Ended::LetGo,
                 },
                 () = tokio::time::sleep(MINUTE) => {
@@ -155,7 +155,7 @@ async fn name() -> String {
     let Some(registered) = register::registered() else { return "a Citizen".to_string() };
     let fallback = format!("{}:{}", registered.agent.template, registered.agent.index);
     let Ok(handle) = daemon::handle().await else { return fallback };
-    let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
+    let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None, via: None };
     match agents::get::client::execute::execute(&handle, &request).await {
         Ok(agents::get::server::response::Frame::Found(agent)) => agent.name.unwrap_or(fallback),
         _ => fallback,
@@ -164,7 +164,7 @@ async fn name() -> String {
 
 /// The request, made and held open: rule 1.
 async fn ask(text: &str) -> Result<(create::client::execute::ExecuteStream, diverge_sdk::daemon::client::Cancel), String> {
-    let request = create::client::request::Frame { request: vec![ContentBlock::text(text)], respondable: false, to: create::client::request::To::All, relay: None };
+    let request = create::client::request::Frame { request: vec![ContentBlock::text(text)], respondable: false, to: create::client::request::To::All, relay: None, via: None };
     let handle = daemon::handle().await?;
     if let Ok(opened) = create::client::execute::execute(&handle, &request).await {
         return Ok(opened);

@@ -126,7 +126,7 @@ fn sent(item: Item) -> Result<CallToolResult, String> {
 async fn whoami() -> Result<CallToolResult, String> {
     let registered = register::registered().ok_or("the gateway is not registered")?;
     let handle = daemon::handle().await?;
-    let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
+    let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None, via: None };
     let agent = match agents::get::client::execute::execute(&handle, &request).await {
         Ok(agents::get::server::response::Frame::Found(agent)) => agent,
         Ok(other) => return Err(format!("the daemon answered {}", serde_json::to_string(&other).unwrap_or_default())),

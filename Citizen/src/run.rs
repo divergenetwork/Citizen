@@ -103,10 +103,14 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
 
 /// Rule 6.
 pub async fn enqueue(Json(request): Json<enqueue::request::Request>) -> Result<StatusCode, Refusal> {
-    if !pump::push(parts(&request.messages)).await {
+    let messages = match request {
+        enqueue::request::Request::Chat { messages } => messages,
+        enqueue::request::Request::StructuredDecisions(_) => return Err((StatusCode::BAD_REQUEST, Json(json!({ "kind": "content", "error": "this agent takes no structured decisions" })))),
+    };
+    if !pump::push(parts(&messages)).await {
         return Err((StatusCode::CONFLICT, Json(json!({ "kind": "closed", "error": "no run is open" }))));
     }
-    pump::enqueued(tool::enqueue(&request.messages).await.map_err(refusal)?);
+    pump::enqueued(tool::enqueue(&messages).await.map_err(refusal)?);
     Ok(StatusCode::NO_CONTENT)
 }
 
