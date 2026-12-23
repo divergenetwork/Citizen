@@ -61,7 +61,7 @@ pub async fn address() -> Result<String, Refusal> {
     let unreached = |why: String| refused(StatusCode::SERVICE_UNAVAILABLE, "daemon", &why);
     let own = registered()?.own.clone();
     let handle = daemon::handle().await.map_err(unreached)?;
-    let request = tools::get::client::request::Frame { tool: own, arguments: false, relay: None, via: None };
+    let request = tools::get::client::request::Frame { tool: own, arguments: false, relay: None };
     let found = match tools::get::client::execute::execute(&handle, &request).await {
         Ok(tools::get::server::response::Frame::Found(found)) => found,
         Ok(other) => return Err(unreached(format!("the daemon answered the gateway's own record with {}", serde_json::to_string(&other).unwrap_or_default()))),

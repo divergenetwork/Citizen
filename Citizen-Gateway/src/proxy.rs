@@ -204,7 +204,7 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
     }
     let registered = register::registered().ok_or_else(|| ErrorData::internal_error("the gateway is not registered", None))?;
     let handle = daemon::handle().await.map_err(|why| ErrorData::internal_error(format!("the daemon was not reached: {why}"), None))?;
-    let request = connect::client::request::Frame { agent: registered.agent.reference(), relay: None, via: None };
+    let request = connect::client::request::Frame { agent: registered.agent.reference(), relay: None };
     let agent = match connect::client::execute::execute(&handle, &request).await {
         Ok(agent) => agent,
         Err(error) => {

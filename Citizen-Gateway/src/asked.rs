@@ -155,16 +155,16 @@ async fn name() -> String {
     let Some(registered) = register::registered() else { return "a Citizen".to_string() };
     let fallback = format!("{}:{}", registered.agent.template, registered.agent.index);
     let Ok(handle) = daemon::handle().await else { return fallback };
-    let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None, via: None };
+    let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
     match agents::get::client::execute::execute(&handle, &request).await {
-        Ok(agents::get::server::response::Frame::Found(agent)) => agent.name.unwrap_or(fallback),
+        Ok(agents::get::server::response::Frame::Found(item)) => item.agent().and_then(|agent| agent.name.clone()).unwrap_or(fallback),
         _ => fallback,
     }
 }
 
 /// The request, made and held open: rule 1.
 async fn ask(text: &str) -> Result<(create::client::execute::ExecuteStream, diverge_sdk::daemon::client::Cancel), String> {
-    let request = create::client::request::Frame { request: vec![ContentBlock::text(text)], respondable: false, to: create::client::request::To::All, relay: None, via: None };
+    let request = create::client::request::Frame { request: vec![ContentBlock::text(text)], respondable: false, to: create::client::request::To::All, relay: None };
     let handle = daemon::handle().await?;
     if let Ok(opened) = create::client::execute::execute(&handle, &request).await {
         return Ok(opened);
