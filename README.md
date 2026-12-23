@@ -20,7 +20,7 @@ Each image is released by hand, by its own workflow in `.github/workflows`. The 
 first: the agent names the gateway's digest (`GATEWAY_DIGEST` in `Citizen/src/register.rs`), which is
 set to what the gateway's release published before the agent is released.
 
-`cargo clippy --workspace --all-targets` and `cargo test --workspace` need no daemon.
+`cargo clippy --workspace --all-targets` and `cargo test --workspace` need no civilization.
 
 ## License
 

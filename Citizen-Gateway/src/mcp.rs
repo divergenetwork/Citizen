@@ -1,4 +1,4 @@
-//! The MCP server the daemon reaches, at `/mcp`. It names itself
+//! The MCP server the civilization reaches, at `/mcp`. It names itself
 //! `citizen` and serves no tools: everything the gateway does is for the
 //! outside agent, at [`proxy`](crate::proxy).
 

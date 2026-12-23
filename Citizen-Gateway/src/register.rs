@@ -1,5 +1,5 @@
 //! `POST /register`: who the gateway is, once, and what it asks of the
-//! daemon.
+//! civilization.
 //!
 //! The rules:
 //!
@@ -18,7 +18,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use diverge_sdk::container_proxy::inside::register;
 use diverge_sdk::container_proxy::inside::register::response::Response;
-use diverge_sdk::daemon::{key, reference};
+use diverge_sdk::civilization::{key, reference};
 use diverge_sdk::shared::containers::request::Which;
 use diverge_sdk::shared::permission::{Grant, agents, tools};
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// The agent, as a request of the daemon names it.
+    /// The agent, as a request of the civilization names it.
     pub fn reference(&self) -> reference::Agent {
         reference::Agent::TemplateIndex { template: self.template.clone(), index: self.index }
     }
@@ -46,7 +46,7 @@ impl Agent {
 pub struct Registered {
     /// The agent the gateway is of.
     pub agent: Agent,
-    /// The gateway itself, as a request of the daemon names it.
+    /// The gateway itself, as a request of the civilization names it.
     pub own: reference::Tool,
     /// Whom it may ask to connect an agent of their own.
     pub requests: Vec<Request>,
@@ -60,7 +60,7 @@ pub fn registered() -> Option<&'static Registered> {
     REGISTERED.get()
 }
 
-/// What the gateway asks of the daemon:
+/// What the gateway asks of the civilization:
 ///
 /// - over the agent that has it: `get`, for `whoami`, and `connect`, to
 ///   use its tools as it;

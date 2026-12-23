@@ -10,7 +10,7 @@
 //!    anything of MCP is read. The first with the key that is answered
 //!    with success is the first connection, which ends the request for
 //!    one ([`asked`](crate::asked)).
-//! 2. **The regular tools and resources are the agent's**, as the daemon
+//! 2. **The regular tools and resources are the agent's**, as the civilization
 //!    serves them to it, asked for over one connect scope on the agent,
 //!    shared by every session. Its notifications are linked to the
 //!    outside agent's, whatever MCP version each outside client speaks:
@@ -67,7 +67,7 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use diverge_sdk::daemon::endpoints::agents::connect;
+use diverge_sdk::civilization::endpoints::agents::connect;
 use diverge_sdk::provider::endpoints::containers::client::UnaryError;
 use futures_util::StreamExt as _;
 use rmcp::model::{
@@ -89,7 +89,7 @@ use crate::inbox::notice;
 use crate::peers::PEERS;
 use crate::state::{INBOX, STORE, WATCH};
 use crate::watch::Item;
-use crate::{caller, daemon, register, special};
+use crate::{caller, civilization, register, special};
 
 /// The path of the server.
 pub const PATH: &str = "/api/mcp";
@@ -203,12 +203,12 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
         return Ok(Arc::clone(scope));
     }
     let registered = register::registered().ok_or_else(|| ErrorData::internal_error("the gateway is not registered", None))?;
-    let handle = daemon::handle().await.map_err(|why| ErrorData::internal_error(format!("the daemon was not reached: {why}"), None))?;
+    let handle = civilization::handle().await.map_err(|why| ErrorData::internal_error(format!("the civilization was not reached: {why}"), None))?;
     let request = connect::client::request::Frame { agent: registered.agent.reference(), relay: None };
     let agent = match connect::client::execute::execute(&handle, &request).await {
         Ok(agent) => agent,
         Err(error) => {
-            daemon::forget().await;
+            civilization::forget().await;
             return Err(ErrorData::internal_error(format!("the agent could not be connected to: {error}"), None));
         }
     };
@@ -281,7 +281,7 @@ async fn reaped(scope: Arc<Scope>) {
 
 /// One exchange on the scope (rule 2). `$again` is whether an exchange
 /// the scope did not answer is asked once more, on a new scope. What the
-/// daemon refuses is the answer, and is never asked again.
+/// civilization refuses is the answer, and is never asked again.
 macro_rules! ask {
     ($again:expr, |$scope:ident| $exchange:expr) => {{
         let mut again: bool = $again;
@@ -466,7 +466,7 @@ impl ServerHandler for Proxy {
         Ok(ListResourcesResult::with_all_items(resources().await?))
     }
 
-    /// There are no resource templates: the daemon carries none.
+    /// There are no resource templates: the civilization carries none.
     async fn list_resource_templates(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, ErrorData> {
         Ok(ListResourceTemplatesResult::with_all_items(Vec::new()))
     }

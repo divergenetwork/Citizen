@@ -32,7 +32,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use diverge_sdk::daemon::endpoints::tools::api::server::response::Frame;
+use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::provider::endpoints::containers::agents::run::server::response::AgenticLoopChunk;
 use futures_util::StreamExt as _;
 use tokio::sync::{Mutex, mpsc};

@@ -31,7 +31,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::daemon;
+use crate::civilization;
 
 /// The tables, made on first use.
 const CREATE: [&str; 3] = [
@@ -45,7 +45,7 @@ const CREATE: [&str; 3] = [
 pub struct Stored {
     /// Its id: larger than every message's before it.
     pub id: i64,
-    /// The key the daemon delivered it under.
+    /// The key the civilization delivered it under.
     pub key: String,
     /// When it arrived.
     pub received: DateTime<Utc>,
@@ -95,7 +95,7 @@ fn stored((id, key, received, Json(content)): Row) -> Stored {
 async fn pool() -> Result<&'static PgPool, String> {
     static POOL: OnceCell<PgPool> = OnceCell::const_new();
     POOL.get_or_try_init(|| async {
-        let pool = PgPoolOptions::new().max_connections(4).connect(&daemon::client().postgres_url(Scope::Instance)).await.map_err(|error| error.to_string())?;
+        let pool = PgPoolOptions::new().max_connections(4).connect(&civilization::client().postgres_url(Scope::Instance)).await.map_err(|error| error.to_string())?;
         for statement in CREATE {
             sqlx::query(statement).execute(&pool).await.map_err(|error| error.to_string())?;
         }

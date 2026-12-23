@@ -1,4 +1,4 @@
-//! The agent's requests of its gateway, through the daemon's `tools api`.
+//! The agent's requests of its gateway, through the civilization's `tools api`.
 //!
 //! The rules:
 //!
@@ -17,8 +17,8 @@ use std::sync::OnceLock;
 
 use diverge_sdk::container_proxy::inside::Client;
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
-use diverge_sdk::daemon::endpoints::tools::api;
-use diverge_sdk::daemon::endpoints::tools::api::server::response::Frame;
+use diverge_sdk::civilization::endpoints::tools::api;
+use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::shared::containers::api::request::Head;
 use diverge_sdk::wire::client::handle::Handle;
 use futures_util::StreamExt as _;
@@ -35,13 +35,13 @@ const ENQUEUE: &str = "/api/enqueue";
 /// The most of an answer's body that is read whole.
 const REASON: usize = 64 * 1024;
 
-/// The proxy beside the program, which the daemon is dialled through.
+/// The proxy beside the program, which the civilization is dialled through.
 pub fn client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(Client::new)
 }
 
-/// The connection to the daemon: dialled on first use, kept, and
+/// The connection to the civilization: dialled on first use, kept, and
 /// dialled again when a request finds it gone.
 static HANDLE: Mutex<Option<Handle>> = Mutex::const_new(None);
 
@@ -63,7 +63,7 @@ async fn handle() -> Result<Handle, String> {
     if let Some(handle) = held.as_ref() {
         return Ok(handle.clone());
     }
-    let handle = client().daemon().await.map_err(|error| error.to_string())?;
+    let handle = client().civilization().await.map_err(|error| error.to_string())?;
     *held = Some(handle.clone());
     Ok(handle)
 }
@@ -98,12 +98,12 @@ async fn post(path: &str, body: Vec<u8>) -> Result<api::client::execute::Execute
     };
     if way.body(&body).await.is_err() || way.end().await.is_err() {
         forget().await;
-        return Err(Refused::Unreached("the connection to the daemon was lost".to_string()));
+        return Err(Refused::Unreached("the connection to the civilization was lost".to_string()));
     }
     match answers.next().await {
         Some(Ok(Frame::Head(head))) if head.status == 200 => Ok(answers),
         Some(Ok(Frame::Head(head))) => Err(Refused::Answered(head.status, whole(&mut answers).await)),
-        Some(Ok(Frame::NotFound)) => Err(Refused::Unreached("the daemon finds no gateway of this agent's".to_string())),
+        Some(Ok(Frame::NotFound)) => Err(Refused::Unreached("the civilization finds no gateway of this agent's".to_string())),
         Some(Ok(Frame::Forbidden)) => Err(Refused::Unreached("the agent may not reach its gateway".to_string())),
         Some(Ok(Frame::NoApi)) => Err(Refused::Unreached("the gateway's image declares no API".to_string())),
         Some(Ok(Frame::Error(error))) => Err(Refused::Unreached(error.0.to_string())),

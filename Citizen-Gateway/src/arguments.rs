@@ -23,7 +23,7 @@ fn example() -> Value {
     json!({ "requests": [{ "accounts": { "identities": [{ "issuer": "https://identity.diverge.network", "subject": "ronald.admin" }] } }] })
 }
 
-/// Some of what a daemon has that the gateway may make a request of:
+/// Some of what a civilization has that the gateway may make a request of:
 /// an object of one member, named for the kind, whose value is how far
 /// into the kind it reaches, as `{"accounts": "any"}` or `{"agents":
 /// {"any_tags": ["oncall"]}}`.
@@ -43,7 +43,7 @@ pub enum Request {
 }
 
 impl From<Request> for Grant {
-    /// The daemon's grant it is: `request`, over that kind, that far.
+    /// The civilization's grant it is: `request`, over that kind, that far.
     fn from(request: Request) -> Grant {
         match request {
             Request::Accounts(within) => Grant::Accounts(accounts::Permission::Over { actions: vec![accounts::Over::Request], within }),
@@ -64,7 +64,7 @@ mod tests {
         let front = page.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map(|(front, _)| front).expect("frontmatter");
         let front: serde_json::Value = serde_json::from_str(front).expect("frontmatter is JSON");
         assert_eq!(front["schema"], serde_json::to_value(schemars::schema_for!(Arguments)).unwrap());
-        // The daemon refuses a description of more than 132 characters.
+        // The civilization refuses a description of more than 132 characters.
         assert!(front["description"].as_str().expect("a description").chars().count() <= 132);
     }
 

@@ -1,18 +1,18 @@
 //! `POST /register`: the arguments, once; the gateway the agent depends
-//! on and what it asks of the daemon, answered.
+//! on and what it asks of the civilization, answered.
 //!
 //! The rules:
 //!
 //! 1. Arguments that are not [`Arguments`] are `400`.
 //! 2. The agent declares its gateway ([`gateway`]), which is its own:
 //!    the gateway's image is of scope `instance`. It is kept by the name
-//!    the daemon's requests give it: the template's id, owned by this
+//!    the civilization's requests give it: the template's id, owned by this
 //!    agent.
 //! 3. A second registration, whatever it carries, is `409`.
 //! 4. Otherwise `200`, declaring the gateway and nothing else, and
 //!    [`permissions`].
 //! 5. The watch on the gateway is begun then, beside the answer
-//!    ([`pump`](crate::pump)), and not waited for: the daemon reads
+//!    ([`pump`](crate::pump)), and not waited for: the civilization reads
 //!    nothing the agent sends it until this answer is out.
 
 use std::sync::OnceLock;
@@ -21,8 +21,8 @@ use axum::Json;
 use axum::http::StatusCode;
 use diverge_sdk::container_proxy::inside::register;
 use diverge_sdk::container_proxy::inside::register::response::Response;
-use diverge_sdk::daemon::expose::{Door, Expose};
-use diverge_sdk::daemon::reference;
+use diverge_sdk::civilization::expose::{Door, Expose};
+use diverge_sdk::civilization::reference;
 use diverge_sdk::shared::Identity;
 use diverge_sdk::shared::canonical;
 use diverge_sdk::shared::containers::dependencies::Template;
@@ -33,7 +33,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::arguments::{Arguments, Request};
 
-/// The agent's gateway, as the daemon's requests name it, kept at the
+/// The agent's gateway, as the civilization's requests name it, kept at the
 /// one registration.
 static GATEWAY: OnceLock<reference::Tool> = OnceLock::new();
 
@@ -56,7 +56,7 @@ const GATEWAY_DIGEST: &str = "sha256:432f85598247e82d130882b9a300732c2430333e5ff
 
 /// The gateway template the agent declares: the gateway's image, with
 /// nothing beyond what it needs, no mount, the agent's `requests` as its
-/// arguments, and its API exposed on `provider` at the path the daemon
+/// arguments, and its API exposed on `provider` at the path the civilization
 /// derives, which is each agent's own. Every Citizen agent naming the
 /// same provider and requests declares the same template, and each has
 /// its own gateway of it.
@@ -76,14 +76,14 @@ pub fn gateway(provider: Identity, requests: &[Request]) -> Template {
     }
 }
 
-/// A tool template's id, as the daemon names it: the lowercase
+/// A tool template's id, as the civilization names it: the lowercase
 /// hexadecimal SHA-256 of the canonical bytes of the template as it is
 /// hashed, its image's references absent.
 fn id(template: &Template) -> Result<String, serde_json::Error> {
     Ok(hex::encode(Sha256::digest(canonical::bytes(&template.hashed())?)))
 }
 
-/// What the agent asks of the daemon: `api` over the tools it has,
+/// What the agent asks of the civilization: `api` over the tools it has,
 /// which is how it reaches its gateway.
 pub fn permissions() -> Vec<Grant> {
     vec![Grant::Tools(tools::Permission::Over { actions: vec![tools::Over::Api], within: tools::Within::Attached })]

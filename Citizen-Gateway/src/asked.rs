@@ -8,23 +8,23 @@
 //!    ([`STORE`]'s record of it). The first such connection withdraws
 //!    the request for good ([`connected`]).
 //! 3. **It says what to paste into one's agent**: the MCP server's URL,
-//!    as the daemon has it open now, and the key. So it waits while the
+//!    as the civilization has it open now, and the key. So it waits while the
 //!    exposure is closed, looking each [`MINUTE`].
 //! 4. **It stays true.** The URL is looked at each minute while the
 //!    request stands, and a new one makes the request again. A request
-//!    the daemon lets go is made again a minute later.
+//!    the civilization lets go is made again a minute later.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use diverge_sdk::daemon::endpoints::agents;
-use diverge_sdk::daemon::endpoints::requests::create;
+use diverge_sdk::civilization::endpoints::agents;
+use diverge_sdk::civilization::endpoints::requests::create;
 use futures_util::StreamExt as _;
 use rmcp::model::ContentBlock;
 use tokio::sync::Notify;
 
 use crate::state::STORE;
-use crate::{api, daemon, register};
+use crate::{api, civilization, register};
 
 /// How long between looks: rules 3 and 4.
 pub const MINUTE: Duration = Duration::from_secs(60);
@@ -57,7 +57,7 @@ pub async fn connected() {
 enum Ended {
     /// The first connection came: rule 2.
     Connected,
-    /// The daemon let it go: rule 4.
+    /// The civilization let it go: rule 4.
     LetGo,
     /// The URL changed: rule 4.
     Moved,
@@ -154,7 +154,7 @@ async fn ready() -> Result<(String, String, String), String> {
 async fn name() -> String {
     let Some(registered) = register::registered() else { return "a Citizen".to_string() };
     let fallback = format!("{}:{}", registered.agent.template, registered.agent.index);
-    let Ok(handle) = daemon::handle().await else { return fallback };
+    let Ok(handle) = civilization::handle().await else { return fallback };
     let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
     match agents::get::client::execute::execute(&handle, &request).await {
         Ok(agents::get::server::response::Frame::Found(item)) => item.agent().and_then(|agent| agent.name.clone()).unwrap_or(fallback),
@@ -163,14 +163,14 @@ async fn name() -> String {
 }
 
 /// The request, made and held open: rule 1.
-async fn ask(text: &str) -> Result<(create::client::execute::ExecuteStream, diverge_sdk::daemon::client::Cancel), String> {
+async fn ask(text: &str) -> Result<(create::client::execute::ExecuteStream, diverge_sdk::civilization::client::Cancel), String> {
     let request = create::client::request::Frame { request: vec![ContentBlock::text(text)], respondable: false, to: create::client::request::To::All, relay: None };
-    let handle = daemon::handle().await?;
+    let handle = civilization::handle().await?;
     if let Ok(opened) = create::client::execute::execute(&handle, &request).await {
         return Ok(opened);
     }
-    daemon::forget().await;
-    let handle = daemon::handle().await?;
+    civilization::forget().await;
+    let handle = civilization::handle().await?;
     create::client::execute::execute(&handle, &request).await.map_err(|error| error.to_string())
 }
 

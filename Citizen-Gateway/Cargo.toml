@@ -16,8 +16,8 @@ name = "citizen-gateway"
 path = "src/main.rs"
 
 [dependencies]
-# The container's contract with the proxy beside it, the daemon's
-# requests, and the caller the daemon attests.
+# The container's contract with the proxy beside it, the civilization's
+# requests, and the caller the civilization attests.
 diverge-sdk = { workspace = true }
 # The watch, as a stream of events.
 async-stream = { workspace = true }
@@ -26,7 +26,7 @@ axum = { workspace = true }
 # When a message was received.
 chrono = { workspace = true }
 futures-util = { workspace = true }
-# The two MCP servers: the daemon's, and the outside agent's.
+# The two MCP servers: the civilization's, and the outside agent's.
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 # `--schema` states the arguments'; the special tools state theirs.
 schemars = { workspace = true }

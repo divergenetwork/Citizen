@@ -13,7 +13,7 @@ mod api;
 mod asked;
 mod arguments;
 mod caller;
-mod daemon;
+mod civilization;
 mod inbox;
 mod mcp;
 mod peers;

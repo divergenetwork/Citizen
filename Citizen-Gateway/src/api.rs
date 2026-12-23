@@ -7,9 +7,9 @@
 //! 1. `GET /api/url` and `GET /api/key` are a person's own account's
 //!    alone: any other caller, the public among them, is `403`.
 //! 2. `/api/url` answers `{"url":"<the API's public URL>/mcp"}`. The
-//!    public URL is read from the daemon at each request, never kept, so
+//!    public URL is read from the civilization at each request, never kept, so
 //!    it is the one open now. While the exposure is closed it is `503`,
-//!    with the daemon's reason.
+//!    with the civilization's reason.
 //! 3. `/api/key` answers `{"key":…}`.
 //!
 //! And for the gateway's own agent alone, any other caller `403`:
@@ -28,14 +28,14 @@ use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
-use diverge_sdk::daemon::endpoints::tools;
-use diverge_sdk::daemon::expose::Door;
+use diverge_sdk::civilization::endpoints::tools;
+use diverge_sdk::civilization::expose::Door;
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::state::{INBOX, STORE, WATCH};
-use crate::{caller, daemon, register};
+use crate::{caller, civilization, register};
 
 /// A refusal: its status, and a body of its kind and why.
 pub type Refusal = (StatusCode, Json<Value>);
@@ -55,18 +55,18 @@ fn person(headers: &HeaderMap) -> Result<(), Refusal> {
     caller::person(headers).map_err(|why| refused(StatusCode::FORBIDDEN, "forbidden", &why))
 }
 
-/// The API's public URL as the daemon has it open now, with no `/` at
+/// The API's public URL as the civilization has it open now, with no `/` at
 /// its end; or why there is none.
 pub async fn address() -> Result<String, Refusal> {
-    let unreached = |why: String| refused(StatusCode::SERVICE_UNAVAILABLE, "daemon", &why);
+    let unreached = |why: String| refused(StatusCode::SERVICE_UNAVAILABLE, "civilization", &why);
     let own = registered()?.own.clone();
-    let handle = daemon::handle().await.map_err(unreached)?;
+    let handle = civilization::handle().await.map_err(unreached)?;
     let request = tools::get::client::request::Frame { tool: own, arguments: false, relay: None };
     let found = match tools::get::client::execute::execute(&handle, &request).await {
         Ok(tools::get::server::response::Frame::Found(found)) => found,
-        Ok(other) => return Err(unreached(format!("the daemon answered the gateway's own record with {}", serde_json::to_string(&other).unwrap_or_default()))),
+        Ok(other) => return Err(unreached(format!("the civilization answered the gateway's own record with {}", serde_json::to_string(&other).unwrap_or_default()))),
         Err(error) => {
-            daemon::forget().await;
+            civilization::forget().await;
             return Err(unreached(error.to_string()));
         }
     };

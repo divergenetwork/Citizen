@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use diverge_sdk::daemon::endpoints::agents;
+use diverge_sdk::civilization::endpoints::agents;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::state::{INBOX, WATCH};
 use crate::store::Stored;
 use crate::watch::Item;
-use crate::{daemon, register};
+use crate::{civilization, register};
 
 /// The tools, by name.
 pub const SEND_TEXT: &str = "send_text";
@@ -122,19 +122,19 @@ fn sent(item: Item) -> Result<CallToolResult, String> {
     Ok(CallToolResult::success(vec![ContentBlock::text("sent")]))
 }
 
-/// Who the agent is, from the daemon.
+/// Who the agent is, from the civilization.
 async fn whoami() -> Result<CallToolResult, String> {
     let registered = register::registered().ok_or("the gateway is not registered")?;
-    let handle = daemon::handle().await?;
+    let handle = civilization::handle().await?;
     let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
     let agent = match agents::get::client::execute::execute(&handle, &request).await {
         Ok(agents::get::server::response::Frame::Found(item)) => match item {
             agents::list::server::response::Item::Agent(agent) => agent,
-            agents::list::server::response::Item::Deleted(_) => return Err("the daemon says this agent is deleted".to_string()),
+            agents::list::server::response::Item::Deleted(_) => return Err("the civilization says this agent is deleted".to_string()),
         },
-        Ok(other) => return Err(format!("the daemon answered {}", serde_json::to_string(&other).unwrap_or_default())),
+        Ok(other) => return Err(format!("the civilization answered {}", serde_json::to_string(&other).unwrap_or_default())),
         Err(error) => {
-            daemon::forget().await;
+            civilization::forget().await;
             return Err(error.to_string());
         }
     };

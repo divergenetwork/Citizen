@@ -1,4 +1,4 @@
-//! Who is asking: the caller of an API request, as the daemon attests
+//! Who is asking: the caller of an API request, as the civilization attests
 //! it in the `diverge.network` header, and never as the request says.
 //!
 //! The rules:
@@ -16,7 +16,7 @@ use diverge_sdk::shared::mcp::attestation::Caller;
 
 use crate::register::Agent;
 
-/// The caller, from the header the daemon stamped the request with, or
+/// The caller, from the header the civilization stamped the request with, or
 /// why it has none.
 pub fn caller(headers: &HeaderMap) -> Result<Caller, String> {
     let stamp = headers.get(diverge_sdk::shared::mcp::KEY).ok_or_else(|| "the request carries no stamp".to_string())?;
