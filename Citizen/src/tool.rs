@@ -88,7 +88,6 @@ async fn post(path: &str, body: Vec<u8>) -> Result<api::client::execute::Execute
             headers: vec![("content-type".to_string(), "application/json".to_string()), ("content-length".to_string(), body.len().to_string())],
         },
         relay: None,
-        
     };
     let (mut answers, way) = match api::client::execute::execute(&handle, &request).await {
         Ok(opened) => opened,
