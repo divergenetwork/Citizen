@@ -17,17 +17,18 @@
 //!    chat run's messages are, and its run begins with the decision itself
 //!    and ends with the home agent's answer.
 //! 4. A run of the agent's own begins with what was held.
-//! 5. A run is `200`, server-sent events: a chat run's messages first, as
-//!    their user parts, each under its key, so each is credited to its
-//!    sender; a decision run's decision first; then what it is handed, in
-//!    order, until it ends. An emission is acknowledged in the step that
+//! 5. A run is `200`, server-sent events: what it is handed, in order,
+//!    until it ends. A chat run's messages, as their user parts, each under
+//!    its key, so each is credited to its sender, and a decision run's
+//!    decision, are handed to it once the home agent's log shows them
+//!    landed ([`pump`](crate::pump)). An emission is acknowledged in the step that
 //!    sends it on, so one the stream never sends is never acknowledged as
 //!    emitted ([`pump`](crate::pump)).
 //! 6. A comment goes out on the stream when it is quiet, so the
 //!    connection is never idle for long; the proxy reads only data.
 //! 7. An enqueue is delivered as rules 2 and 3 say, and answered `204`
-//!    once accepted; only then are its parts, or its decision, put into
-//!    the open run. With no run open that takes it, it is `409`, `closed`,
+//!    once accepted; its parts, or its decision, are put into the open run
+//!    once the home agent's log shows them landed. With no run open that takes it, it is `409`, `closed`,
 //!    and nothing is delivered, so the proxy starts the next run on it.
 
 use std::convert::Infallible;
@@ -111,11 +112,8 @@ async fn reached(id: u64, generation: u64) -> Result<Delivery, Refusal> {
 }
 
 /// Rules 5 and 6: the run's stream.
-fn stream(first: Vec<AgenticLoopChunk>, mut taken: Taken) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+fn stream(mut taken: Taken) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let events = async_stream::stream! {
-        for chunk in &first {
-            yield event(chunk);
-        }
         while let Some(next) = taken.next().await {
             match next {
                 Handed::Chunks(chunks) => {
@@ -148,9 +146,9 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
         run::request::Request::Chat { messages } => {
             let taken = pump::chat().await.map_err(not_begun)?;
             let id = tool::deliver(taken.watch(), &messages).await.map_err(unreached)?;
-            pump::delivering(taken.number(), id).await;
+            pump::delivering(taken.number(), id, parts(&messages)).await;
             reached(id, taken.generation()).await?;
-            Ok(stream(parts(&messages), taken))
+            Ok(stream(taken))
         }
         run::request::Request::StructuredDecisions(decision) => {
             if !register::structured_decisions() {
@@ -158,11 +156,11 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
             }
             let taken = pump::decision(decision.key.clone()).await.map_err(not_begun)?;
             let id = tool::decide(taken.watch(), &decision).await.map_err(unreached)?;
-            pump::delivering(taken.number(), id).await;
+            pump::delivering(taken.number(), id, vec![asked(&decision)]).await;
             reached(id, taken.generation()).await?;
-            Ok(stream(vec![asked(&decision)], taken))
+            Ok(stream(taken))
         }
-        run::request::Request::Autonomous => Ok(stream(Vec::new(), pump::own().await.map_err(not_begun)?)),
+        run::request::Request::Autonomous => Ok(stream(pump::own().await.map_err(not_begun)?)),
     }
 }
 

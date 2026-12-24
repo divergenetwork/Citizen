@@ -4,9 +4,10 @@
 //! The rules:
 //!
 //! 1. `state` is how the link to the home agent stands, and the watch's
-//!    number; `outcome` what became of a delivery; `placed` where an
-//!    accepted chat went; `decided` the home agent's answer to a
-//!    structured decision ([`pump`](crate::pump)).
+//!    number; `outcome` what became of a delivery; `echoed` that an
+//!    accepted delivery landed in the home agent's log, and `dropped` that
+//!    it never will; `decided` the home agent's answer to a structured
+//!    decision ([`pump`](crate::pump)).
 //! 2. What the home agent does is an emission, under the id the agent
 //!    acknowledges it by: `tool_call` is the agent's tool call, under the
 //!    passport's id for the call, and `tool_result` the tool's response
@@ -32,7 +33,8 @@ use serde_json::{Value, json};
 enum Item {
     State { connected: bool, home: bool, watch: u64 },
     Outcome { id: u64, result: String },
-    Placed { id: u64, going: bool },
+    Echoed { id: u64, going: bool },
+    Dropped { id: u64 },
     Decided { key: String, decisions: Option<Value> },
     ToolCall { id: u64, call: String, name: String, arguments: Value },
     ToolResult { id: u64, call: String, result: Value },
@@ -80,9 +82,11 @@ pub enum Converted {
     State { connected: bool, home: bool, watch: u64 },
     /// Rule 1: what became of the delivery of the id.
     Outcome { id: u64, delivery: Delivery },
-    /// Rule 1: where the accepted chat of the id went: whether the home
-    /// agent's run it is in is still going.
-    Placed { id: u64, going: bool },
+    /// Rule 1: the accepted delivery of the id landed: whether the home
+    /// agent's run it landed in is still going.
+    Echoed { id: u64, going: bool },
+    /// Rule 1: the accepted delivery of the id never will.
+    Dropped { id: u64 },
     /// Rules 1 and 4: the answer to the decision of the key, or the fatal
     /// notification of none.
     Decided { key: String, answer: Result<AgenticLoopChunk, AgenticLoopChunk> },
@@ -128,7 +132,8 @@ pub fn convert(data: &str) -> Converted {
     let (id, chunk) = match item {
         Item::State { connected, home, watch } => return Converted::State { connected, home, watch },
         Item::Outcome { id, result } => return Converted::Outcome { id, delivery: Delivery::of(&result) },
-        Item::Placed { id, going } => return Converted::Placed { id, going },
+        Item::Echoed { id, going } => return Converted::Echoed { id, going },
+        Item::Dropped { id } => return Converted::Dropped { id },
         Item::Decided { key, decisions } => {
             let answer = answer(&key, decisions);
             return Converted::Decided { key, answer };
@@ -163,7 +168,8 @@ mod tests {
     fn the_link_and_the_deliveries_are_read() {
         assert_eq!(convert(r#"{"type":"state","connected":true,"home":false,"watch":2}"#), Converted::State { connected: true, home: false, watch: 2 });
         assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"accepted"}"#), Converted::Outcome { id: 4, delivery: Delivery::Accepted });
-        assert_eq!(convert(r#"{"type":"placed","id":4,"going":true}"#), Converted::Placed { id: 4, going: true });
+        assert_eq!(convert(r#"{"type":"echoed","id":4,"going":true}"#), Converted::Echoed { id: 4, going: true });
+        assert_eq!(convert(r#"{"type":"dropped","id":4}"#), Converted::Dropped { id: 4 });
         assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"not_carried"}"#), Converted::Outcome { id: 4, delivery: Delivery::NotCarried });
     }
 
