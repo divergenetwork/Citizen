@@ -7,9 +7,9 @@
 //! 1. A run while another is open is `409`, `busy`. A chat run or a
 //!    decision run while the passport is not connected is `502`,
 //!    `not_connected`, at once.
-//! 2. **A chat run is answered only once its messages reached the home
-//!    agent**: they are delivered, and the run waits for what became of
-//!    them. `delivered` and `finished` open the run; `not_carried` and
+//! 2. **A chat run is answered only once the home agent's program has
+//!    accepted its messages**: they are delivered, and the run waits for
+//!    what became of them. `accepted` opens the run; `not_carried` and
 //!    `not_delivered` are its `502`, of that kind; a gateway not reached,
 //!    `gateway`.
 //! 3. **A structured decision** is `400`, `content`, where the agent's
@@ -25,10 +25,10 @@
 //!    emitted ([`pump`](crate::pump)).
 //! 6. A comment goes out on the stream when it is quiet, so the
 //!    connection is never idle for long; the proxy reads only data.
-//! 7. An enqueue goes into the open run: its parts are put into it, then
-//!    it is delivered as rules 2 and 3 say, and answered `204` once it
-//!    reached the home agent. With no run open it is `409`, `closed`, and
-//!    nothing is delivered, so the proxy starts the next run on it.
+//! 7. An enqueue is delivered as rules 2 and 3 say, and answered `204`
+//!    once accepted; only then are its parts, or its decision, put into
+//!    the open run. With no run open that takes it, it is `409`, `closed`,
+//!    and nothing is delivered, so the proxy starts the next run on it.
 
 use std::convert::Infallible;
 
@@ -44,7 +44,7 @@ use futures_util::Stream;
 use serde_json::{Value, json};
 
 use crate::convert::Delivery;
-use crate::pump::{self, Handed, Refused, Taken};
+use crate::pump::{self, Handed, Refused, Shown, Taken};
 use crate::register;
 use crate::tool;
 
@@ -100,10 +100,10 @@ fn asked(decision: &Decision) -> AgenticLoopChunk {
     AgenticLoopChunk::UserStructuredDecisions(UserStructuredDecisionsChunk { r#type: Default::default(), decision: decision.clone(), meta: None })
 }
 
-/// Rule 2: a delivery's id waited for, in the generation it was made
-/// in; what became of it, a refusal where it did not reach the home agent.
-async fn reached(delivery: Result<u64, tool::Refused>, generation: u64) -> Result<Delivery, Refusal> {
-    let outcome = pump::outcome(delivery.map_err(unreached)?, generation).await;
+/// Rule 2: the outcome of the delivery of the id, made in the generation,
+/// waited for; a refusal where the home agent's program did not accept it.
+async fn reached(id: u64, generation: u64) -> Result<Delivery, Refusal> {
+    let outcome = pump::outcome(id, generation).await;
     match outcome.failure() {
         Some(kind) => Err(failed(kind)),
         None => Ok(outcome),
@@ -147,8 +147,9 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
     match request {
         run::request::Request::Chat { messages } => {
             let taken = pump::chat().await.map_err(not_begun)?;
-            let delivery = reached(tool::deliver(taken.watch(), &messages).await, taken.generation()).await?;
-            pump::delivered(taken.number(), delivery).await;
+            let id = tool::deliver(taken.watch(), &messages).await.map_err(unreached)?;
+            pump::delivering(taken.number(), id).await;
+            reached(id, taken.generation()).await?;
             Ok(stream(parts(&messages), taken))
         }
         run::request::Request::StructuredDecisions(decision) => {
@@ -156,7 +157,9 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
                 return Err(no_decisions());
             }
             let taken = pump::decision(decision.key.clone()).await.map_err(not_begun)?;
-            reached(tool::decide(taken.watch(), &decision).await, taken.generation()).await?;
+            let id = tool::decide(taken.watch(), &decision).await.map_err(unreached)?;
+            pump::delivering(taken.number(), id).await;
+            reached(id, taken.generation()).await?;
             Ok(stream(vec![asked(&decision)], taken))
         }
         run::request::Request::Autonomous => Ok(stream(Vec::new(), pump::own().await.map_err(not_begun)?)),
@@ -168,18 +171,31 @@ pub async fn enqueue(Json(request): Json<enqueue::request::Request>) -> Result<S
     let closed = || (StatusCode::CONFLICT, Json(json!({ "kind": "closed", "error": "no run is open" })));
     match request {
         enqueue::request::Request::Chat { messages } => {
-            let Some((generation, watch)) = pump::push(parts(&messages)).await else { return Err(closed()) };
-            reached(tool::deliver(watch, &messages).await, generation).await?;
+            let Some((generation, watch)) = pump::enqueue(Shown::Chat(parts(&messages))).await else { return Err(closed()) };
+            let id = match tool::deliver(watch, &messages).await {
+                Ok(id) => id,
+                Err(refused) => {
+                    pump::enqueue_failed().await;
+                    return Err(unreached(refused));
+                }
+            };
+            pump::enqueue_delivering(id).await;
+            reached(id, generation).await?;
         }
         enqueue::request::Request::StructuredDecisions(decision) => {
             if !register::structured_decisions() {
                 return Err(no_decisions());
             }
-            let Some((generation, watch)) = pump::add_decision(decision.key.clone(), asked(&decision)).await else { return Err(closed()) };
-            if let Err(refusal) = reached(tool::decide(watch, &decision).await, generation).await {
-                pump::drop_decision(&decision.key).await;
-                return Err(refusal);
-            }
+            let Some((generation, watch)) = pump::enqueue(Shown::Decision(decision.key.clone(), asked(&decision))).await else { return Err(closed()) };
+            let id = match tool::decide(watch, &decision).await {
+                Ok(id) => id,
+                Err(refused) => {
+                    pump::enqueue_failed().await;
+                    return Err(unreached(refused));
+                }
+            };
+            pump::enqueue_delivering(id).await;
+            reached(id, generation).await?;
         }
     }
     Ok(StatusCode::NO_CONTENT)

@@ -11,19 +11,21 @@
 //!    knowledge is `{false, false}`, the generation moves on, and every
 //!    delivery still waited for is not carried.
 //! 2. **A run is open only while it is justified**: while connected, and
-//!    the home agent is in a run; or while a chat run waits for its
-//!    delivery's outcome; or while a decision run waits for its answers.
-//!    A reset ends the open run, whatever it is, with a fatal
-//!    notification. The home agent's run ending ends a chat run that was
-//!    delivered, and a run of the agent's own; it does not end a decision
-//!    run, nor a chat run still waiting.
-//! 3. **A chat run follows the home agent's run its message is in**,
-//!    whether the message began that run or entered it begun already:
-//!    `delivered` says that run is still going, and it ends when that run
-//!    does. `finished` says it has ended already: the chat run ends once
-//!    its message is said.
-//! 4. **A decision run ends with its answers**: each answer said; none,
-//!    or an answer that is not one, ends it with a fatal notification.
+//!    the home agent is in a run; or while a chat run's message is still
+//!    to be accepted or placed; or while a decision run's decision is still
+//!    to be accepted, or its answers still to come; or while an enqueue
+//!    waits for acceptance. A reset ends the open run, whatever it is, with
+//!    a fatal notification. The home agent's run ending ends a chat run
+//!    that follows it, and a run of the agent's own, once no enqueue waits
+//!    on it; nothing else.
+//! 3. **A chat run follows the home agent's run that took its message.**
+//!    It is accepting until its delivery is `accepted`, then placing until
+//!    it is `placed`: `going` makes it follow the home agent's run, ended
+//!    when that run ends; otherwise it ends at once. While it is open, no
+//!    run of the agent's own is asked for.
+//! 4. **A decision run ends with its answers**, once its decision is
+//!    accepted: each answer said; none, or an answer that is not one, ends
+//!    it with a fatal notification.
 //! 5. **A run of the agent's own is asked for only while it is wanted**:
 //!    connected, none open, and the home agent in a run or an emission
 //!    waiting. It is asked again after [`AGAIN`] until one opens or it is
@@ -42,6 +44,13 @@
 //!    generation that is over is not carried, at once.
 //! 9. **An acknowledgement that cannot be made ends the watch**, so the
 //!    gateway fails the emission: nothing waits on it.
+//! 10. **An enqueue shows nothing until it is accepted**: its parts, or its
+//!     decision, go into the run only then; refused, nothing. The run does
+//!     not end while it waits.
+//! 11. **While the open run's own delivery is not yet accepted, every
+//!     emission is refused**: the home agent may be in a run of the other
+//!     kind, which its message waits behind, and which must not wait on
+//!     this run.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -93,12 +102,42 @@ impl PartialEq for Handed {
 /// What kind of run is open.
 #[derive(Debug, PartialEq)]
 enum Kind {
-    /// A chat run, waiting for its delivery's outcome or not.
-    Chat { waiting: bool },
+    /// A chat run, at its stage (rule 3).
+    Chat(Stage),
     /// A run of the agent's own.
     Own,
-    /// A decision run, with the keys of the decisions it waits for.
-    Decision { keys: HashSet<String> },
+    /// A decision run: whether its decision is still to be accepted, and
+    /// the keys of the decisions it waits for.
+    Decision { accepting: bool, keys: HashSet<String> },
+}
+
+/// Where a chat run stands (rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Its delivery is not yet accepted.
+    Accepting,
+    /// Accepted, and not yet placed.
+    Placing,
+    /// Placed in the home agent's run, which it follows.
+    Following,
+}
+
+/// What an enqueue shows in the run once it is accepted (rule 10).
+#[derive(Debug)]
+pub enum Shown {
+    /// A chat's user parts.
+    Chat(Vec<AgenticLoopChunk>),
+    /// A decision, by its key, and the decision itself.
+    Decision(String, AgenticLoopChunk),
+}
+
+/// An enqueue waiting for its delivery's acceptance (rule 10).
+#[derive(Debug)]
+struct Enqueuing {
+    /// Its delivery's id, once made.
+    delivery: Option<u64>,
+    /// What it shows once accepted.
+    shown: Shown,
 }
 
 /// The run open.
@@ -108,8 +147,21 @@ struct Open {
     number: u64,
     /// What it is.
     kind: Kind,
+    /// The delivery it was begun on, once made.
+    delivery: Option<u64>,
+    /// Rule 10: the enqueue waiting for acceptance.
+    enqueuing: Option<Enqueuing>,
+    /// Rule 10: whether it is to end once the enqueue is answered.
+    ending: bool,
     /// Where it is handed what it emits.
     sender: mpsc::UnboundedSender<Handed>,
+}
+
+impl Open {
+    /// Rule 11: whether its own delivery is not yet accepted.
+    fn accepting(&self) -> bool {
+        matches!(self.kind, Kind::Chat(Stage::Accepting) | Kind::Decision { accepting: true, .. })
+    }
 }
 
 /// Why a run did not begin.
@@ -162,6 +214,8 @@ pub struct Route {
     outcomes: HashMap<u64, Delivery>,
     /// Rule 8: the deliveries waited for.
     waiters: HashMap<u64, oneshot::Sender<Delivery>>,
+    /// Rule 3: a placement come before its run knew its delivery.
+    placement: Option<(u64, bool)>,
     /// What is to be done once the lock is let go.
     after: After,
 }
@@ -183,6 +237,15 @@ impl Route {
         }
     }
 
+    /// Rules 2 and 10: the open run ended, once no enqueue waits on it.
+    fn end_soon(&mut self) {
+        match self.open.as_mut() {
+            Some(open) if open.enqueuing.is_some() => open.ending = true,
+            Some(_) => self.end(Handed::Ended),
+            None => {}
+        }
+    }
+
     /// Rule 6: the emission waiting, acknowledged as not emitted.
     fn refuse_waiting(&mut self) {
         if let (Some((id, _)), Some(watch)) = (self.waiting.take(), self.watch) {
@@ -190,9 +253,14 @@ impl Route {
         }
     }
 
-    /// Rule 6: an emission handed to the open run.
+    /// Rules 6 and 11: an emission handed to the open run; refused where
+    /// the run's own delivery is not yet accepted.
     fn send(&mut self, id: u64, chunk: AgenticLoopChunk) {
         let (Some(open), Some(watch)) = (self.open.as_ref(), self.watch) else { return };
+        if open.accepting() {
+            self.after.acks.push(Ack::Refused { watch, id });
+            return;
+        }
         let (sent, acked) = oneshot::channel();
         // A run already let go drops it: acknowledged as not emitted.
         let _ = open.sender.send(Handed::Emit(chunk, sent));
@@ -209,6 +277,7 @@ impl Route {
         self.watch = None;
         self.generation += 1;
         self.asking = false;
+        self.placement = None;
         self.outcomes.clear();
         for (_, waiter) in self.waiters.drain() {
             let _ = waiter.send(Delivery::NotCarried);
@@ -230,6 +299,80 @@ impl Route {
         }
     }
 
+    /// Rules 3 and 4: the open run's own delivery accepted.
+    fn accepted(&mut self) {
+        let Some(open) = self.open.as_mut() else { return };
+        match &mut open.kind {
+            Kind::Chat(stage @ Stage::Accepting) => *stage = Stage::Placing,
+            Kind::Decision { accepting, .. } => *accepting = false,
+            _ => return,
+        }
+        let delivery = open.delivery;
+        if let Some((id, going)) = self.placement.take()
+            && Some(id) == delivery
+        {
+            self.placed(going);
+        }
+    }
+
+    /// Rule 3: the open chat run's message placed.
+    fn placed(&mut self, going: bool) {
+        let Some(open) = self.open.as_mut() else { return };
+        if open.kind != Kind::Chat(Stage::Placing) {
+            return;
+        }
+        if going && self.home {
+            open.kind = Kind::Chat(Stage::Following);
+        } else {
+            self.end_soon();
+        }
+        self.ask();
+    }
+
+    /// Rule 10: the open run's enqueue answered: what it shows shown, where
+    /// it was accepted; and the run ended where it was to end.
+    fn enqueued(&mut self, accepted: bool) {
+        let Some(open) = self.open.as_mut() else { return };
+        let Some(enqueuing) = open.enqueuing.take() else { return };
+        if accepted {
+            match enqueuing.shown {
+                Shown::Chat(parts) => {
+                    let _ = open.sender.send(Handed::Chunks(parts));
+                }
+                Shown::Decision(key, asked) => {
+                    if let Kind::Decision { keys, .. } = &mut open.kind {
+                        keys.insert(key);
+                    }
+                    let _ = open.sender.send(Handed::Chunks(vec![asked]));
+                }
+            }
+        }
+        // A decision run ends when it waits for no answer, whatever else
+        // would have ended it meanwhile; any other, where it was to end.
+        let done = match &open.kind {
+            Kind::Decision { keys, .. } => keys.is_empty(),
+            _ => open.ending,
+        };
+        if done {
+            self.end(Handed::Ended);
+        }
+        self.ask();
+    }
+
+    /// Rules 3, 4 and 10: what became of the delivery of the id, applied
+    /// to the run whose it is.
+    fn settle_delivery(&mut self, id: u64, delivery: Delivery) {
+        let Some(open) = self.open.as_ref() else { return };
+        let accepted = delivery == Delivery::Accepted;
+        if open.delivery == Some(id) {
+            if accepted {
+                self.accepted();
+            }
+        } else if open.enqueuing.as_ref().is_some_and(|enqueuing| enqueuing.delivery == Some(id)) {
+            self.enqueued(accepted);
+        }
+    }
+
     /// One item of the watch.
     pub fn hand(&mut self, converted: Converted) {
         match converted {
@@ -241,22 +384,32 @@ impl Route {
                 self.watch = Some(watch);
                 if was && !home {
                     self.refuse_waiting();
-                    if matches!(self.open.as_ref().map(|open| &open.kind), Some(Kind::Own | Kind::Chat { waiting: false })) {
-                        self.end(Handed::Ended);
+                    if matches!(self.open.as_ref().map(|open| &open.kind), Some(Kind::Own | Kind::Chat(Stage::Following))) {
+                        self.end_soon();
                     }
                 }
                 self.ask();
             }
-            Converted::Outcome { id, delivery } => match self.waiters.remove(&id) {
-                Some(waiter) => {
-                    let _ = waiter.send(delivery);
+            Converted::Outcome { id, delivery } => {
+                self.settle_delivery(id, delivery);
+                match self.waiters.remove(&id) {
+                    Some(waiter) => {
+                        let _ = waiter.send(delivery);
+                    }
+                    None => {
+                        self.outcomes.insert(id, delivery);
+                    }
                 }
-                None => {
-                    self.outcomes.insert(id, delivery);
-                }
+            }
+            Converted::Placed { id, going } => match self.open.as_ref() {
+                Some(open) if open.delivery == Some(id) && open.kind == Kind::Chat(Stage::Placing) => self.placed(going),
+                // Its run does not know its delivery yet, or has not had
+                // its acceptance: kept until it has.
+                Some(open) if matches!(open.kind, Kind::Chat(Stage::Accepting)) => self.placement = Some((id, going)),
+                _ => {}
             },
             Converted::Decided { key, answer } => {
-                let Some(Open { kind: Kind::Decision { keys }, sender, .. }) = self.open.as_mut() else { return };
+                let Some(Open { kind: Kind::Decision { keys, .. }, sender, .. }) = self.open.as_mut() else { return };
                 if !keys.remove(&key) {
                     return;
                 }
@@ -265,7 +418,7 @@ impl Route {
                     Ok(chunk) => {
                         let _ = sender.send(Handed::Chunks(vec![chunk]));
                         if done {
-                            self.end(Handed::Ended);
+                            self.end_soon();
                         }
                     }
                     Err(chunk) => self.end(Handed::Fatal(chunk)),
@@ -292,12 +445,14 @@ impl Route {
         }
     }
 
-    /// A run opened, of `kind`: the emission waiting sent it first
-    /// (rule 6).
+    /// A run opened, of `kind`: the emission waiting sent it first, or
+    /// refused where the run's own delivery is not yet accepted (rules 6
+    /// and 11).
     fn opened(&mut self, kind: Kind) -> Begun {
         let (sender, handed) = mpsc::unbounded_channel();
         self.number += 1;
-        self.open = Some(Open { number: self.number, kind, sender });
+        self.open = Some(Open { number: self.number, kind, delivery: None, enqueuing: None, ending: false, sender });
+        self.placement = None;
         if let Some((id, chunk)) = self.waiting.take() {
             self.send(id, chunk);
         }
@@ -316,14 +471,15 @@ impl Route {
         Ok(self.opened(kind))
     }
 
-    /// A chat run, waiting for its delivery's outcome (rule 2).
+    /// A chat run, its delivery to be accepted (rule 3).
     pub fn chat(&mut self) -> Result<Begun, Refused> {
-        self.asked(Kind::Chat { waiting: true })
+        self.asked(Kind::Chat(Stage::Accepting))
     }
 
-    /// A decision run, waiting for the answer of `key` (rule 4).
+    /// A decision run, its delivery to be accepted, then waiting for the
+    /// answer of `key` (rule 4).
     pub fn decision(&mut self, key: String) -> Result<Begun, Refused> {
-        self.asked(Kind::Decision { keys: HashSet::from([key]) })
+        self.asked(Kind::Decision { accepting: true, keys: HashSet::from([key]) })
     }
 
     /// A run of the agent's own (rule 5): ended at once where it is no
@@ -341,48 +497,49 @@ impl Route {
         Ok(begun)
     }
 
-    /// Rules 2 and 3: the chat run of the number's delivery came out so.
-    pub fn delivered(&mut self, number: u64, delivery: Delivery) {
-        if self.open.as_ref().is_some_and(|open| open.number == number) {
-            if delivery == Delivery::Finished || !self.home {
-                self.end(Handed::Ended);
-            } else if let Some(open) = self.open.as_mut() {
-                open.kind = Kind::Chat { waiting: false };
-            }
+    /// Rules 3 and 4: the run of the number was begun on the delivery of
+    /// the id; what became of it already, applied.
+    pub fn delivering(&mut self, number: u64, id: u64) {
+        let Some(open) = self.open.as_mut().filter(|open| open.number == number) else { return };
+        open.delivery = Some(id);
+        if let Some(delivery) = self.outcomes.get(&id).copied() {
+            self.settle_delivery(id, delivery);
         }
-        self.ask();
     }
 
-    /// Chunks put into the open run: its generation and watch, where one
-    /// is open.
-    pub fn push(&mut self, chunks: Vec<AgenticLoopChunk>) -> Option<(u64, u64)> {
-        let open = self.open.as_ref().filter(|_| self.connected)?;
-        let watch = self.watch?;
-        open.sender.send(Handed::Chunks(chunks)).ok()?;
-        Some((self.generation, watch))
-    }
-
-    /// A decision put into the open decision run: its generation and
-    /// watch, where one is open.
-    pub fn add_decision(&mut self, key: String, asked: AgenticLoopChunk) -> Option<(u64, u64)> {
+    /// Rule 10: an enqueue into the open run, to show `shown` once
+    /// accepted: the run's generation and watch, where one is open that
+    /// takes it.
+    pub fn enqueue(&mut self, shown: Shown) -> Option<(u64, u64)> {
         let watch = self.watch.filter(|_| self.connected)?;
-        let Some(Open { kind: Kind::Decision { keys }, sender, .. }) = self.open.as_mut() else { return None };
-        keys.insert(key);
-        sender.send(Handed::Chunks(vec![asked])).ok()?;
-        Some((self.generation, watch))
-    }
-
-    /// A decision of the open decision run that was not delivered: it
-    /// waits for no answer, and the run ends where it waits for none.
-    pub fn drop_decision(&mut self, key: &str) {
-        let done = match self.open.as_mut() {
-            Some(Open { kind: Kind::Decision { keys }, .. }) => keys.remove(key) && keys.is_empty(),
+        let open = self.open.as_mut()?;
+        let takes = match (&shown, &open.kind) {
+            (Shown::Decision(..), Kind::Decision { accepting: false, .. }) => true,
+            (Shown::Chat(_), Kind::Own | Kind::Chat(Stage::Placing | Stage::Following)) => true,
             _ => false,
         };
-        if done {
-            self.end(Handed::Ended);
+        if !takes || open.enqueuing.is_some() || open.ending {
+            return None;
         }
-        self.ask();
+        open.enqueuing = Some(Enqueuing { delivery: None, shown });
+        Some((self.generation, watch))
+    }
+
+    /// Rule 10: the open run's enqueue was delivered under the id; what
+    /// became of it already, applied.
+    pub fn enqueue_delivering(&mut self, id: u64) {
+        let Some(enqueuing) = self.open.as_mut().and_then(|open| open.enqueuing.as_mut()) else { return };
+        enqueuing.delivery = Some(id);
+        if let Some(delivery) = self.outcomes.get(&id).copied() {
+            self.settle_delivery(id, delivery);
+        }
+    }
+
+    /// Rule 10: the open run's enqueue was not delivered at all.
+    pub fn enqueue_failed(&mut self) {
+        if self.open.as_ref().is_some_and(|open| open.enqueuing.as_ref().is_some_and(|enqueuing| enqueuing.delivery.is_none())) {
+            self.enqueued(false);
+        }
     }
 
     /// Rule 8: the outcome of the delivery of the id, made in the
@@ -599,26 +756,26 @@ pub async fn outcome(id: u64, generation: u64) -> Delivery {
     waiting.await.unwrap_or(Delivery::NotCarried)
 }
 
-/// Rules 2 and 3.
-pub async fn delivered(number: u64, delivery: Delivery) {
-    with(|route| route.delivered(number, delivery)).await;
+/// Rules 3 and 4: the run of the number was begun on the delivery of
+/// the id.
+pub async fn delivering(number: u64, id: u64) {
+    with(|route| route.delivering(number, id)).await;
 }
 
-/// Chunks put into the open run: its generation and watch, where one is
-/// open.
-pub async fn push(chunks: Vec<AgenticLoopChunk>) -> Option<(u64, u64)> {
-    with(|route| route.push(chunks)).await
+/// Rule 10: an enqueue into the open run, to show `shown` once accepted:
+/// the run's generation and watch, where one is open that takes it.
+pub async fn enqueue(shown: Shown) -> Option<(u64, u64)> {
+    with(|route| route.enqueue(shown)).await
 }
 
-/// A decision put into the open decision run: its generation and watch,
-/// where one is open.
-pub async fn add_decision(key: String, asked: AgenticLoopChunk) -> Option<(u64, u64)> {
-    with(|route| route.add_decision(key, asked)).await
+/// Rule 10: the open run's enqueue was delivered under the id.
+pub async fn enqueue_delivering(id: u64) {
+    with(|route| route.enqueue_delivering(id)).await;
 }
 
-/// A decision of the open decision run that was not delivered.
-pub async fn drop_decision(key: &str) {
-    with(|route| route.drop_decision(key)).await;
+/// Rule 10: the open run's enqueue was not delivered at all.
+pub async fn enqueue_failed() {
+    with(Route::enqueue_failed).await;
 }
 
 #[cfg(test)]
@@ -636,6 +793,10 @@ mod tests {
 
     fn emit(id: u64) -> Converted {
         Converted::Emit { id, chunk: said("emitted") }
+    }
+
+    fn accepted(id: u64) -> Converted {
+        Converted::Outcome { id, delivery: Delivery::Accepted }
     }
 
     fn drained(handed: &mut mpsc::UnboundedReceiver<Handed>) -> Vec<Handed> {
@@ -662,6 +823,14 @@ mod tests {
                 Ack::Later { id, .. } => (id, true),
             })
             .collect()
+    }
+
+    /// A chat run, begun on the delivery of the id, and accepted.
+    fn chatting(route: &mut Route, id: u64) -> (u64, mpsc::UnboundedReceiver<Handed>) {
+        let (number, _, _, handed) = route.chat().unwrap();
+        route.delivering(number, id);
+        route.hand(accepted(id));
+        (number, handed)
     }
 
     #[test]
@@ -725,13 +894,162 @@ mod tests {
     }
 
     #[test]
-    fn an_emission_waiting_goes_first_into_whatever_run_opens() {
+    fn every_emission_is_refused_while_the_runs_own_delivery_is_not_accepted() {
         let mut route = Route::default();
         route.hand(state(true, true));
         route.hand(emit(6));
-        let (_, _, _, mut handed) = route.chat().unwrap();
-        assert!(matches!(drained(&mut handed).first(), Some(Handed::Emit(..))));
-        assert_eq!(acks(&mut route), vec![(6, true)]);
+        route.after();
+        // The run that opens is still accepting: the emission waiting is refused.
+        let (number, _, _, mut handed) = route.chat().unwrap();
+        assert_eq!(acks(&mut route), vec![(6, false)]);
+        route.hand(emit(7));
+        assert_eq!(acks(&mut route), vec![(7, false)]);
+        route.delivering(number, 1);
+        route.hand(accepted(1));
+        route.hand(emit(8));
+        assert_eq!(acks(&mut route), vec![(8, true)], "accepted, it emits");
+        assert!(matches!(drained(&mut handed).as_slice(), [Handed::Emit(..)]));
+    }
+
+    #[test]
+    fn a_chat_run_follows_the_home_agents_run_its_message_was_placed_in() {
+        let mut route = Route::default();
+        route.hand(state(true, false));
+        let (_, mut handed) = chatting(&mut route, 1);
+        // Placing: the home agent's runs neither hold nor end it, and no
+        // run of its own is asked for.
+        route.hand(state(true, true));
+        route.hand(state(true, false));
+        route.hand(state(true, true));
+        assert!(drained(&mut handed).is_empty());
+        assert!(!route.after().ask);
+        route.hand(Converted::Placed { id: 1, going: true });
+        assert!(drained(&mut handed).is_empty(), "it follows the home agent's run");
+        route.hand(state(true, false));
+        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
+    }
+
+    #[test]
+    fn a_chat_placed_in_a_run_ended_already_ends_at_once() {
+        let mut route = Route::default();
+        route.hand(state(true, true));
+        let (_, mut handed) = chatting(&mut route, 2);
+        route.hand(Converted::Placed { id: 2, going: false });
+        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
+    }
+
+    #[test]
+    fn an_outcome_or_a_placement_before_the_run_knows_its_delivery_is_kept() {
+        let mut route = Route::default();
+        route.hand(state(true, true));
+        let (number, _, _, mut handed) = route.chat().unwrap();
+        route.hand(accepted(3));
+        route.hand(Converted::Placed { id: 3, going: true });
+        route.delivering(number, 3);
+        assert_eq!(route.open.as_ref().map(|open| &open.kind), Some(&Kind::Chat(Stage::Following)));
+        assert_eq!(route.outcome(3, route.generation).ok(), Some(Delivery::Accepted), "and its waiter still has it");
+        route.hand(state(true, false));
+        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
+    }
+
+    #[test]
+    fn a_decision_run_is_answered_on_acceptance_and_ended_by_its_answer() {
+        let mut route = Route::default();
+        route.hand(state(true, false));
+        let (number, _, _, mut handed) = route.decision("k".into()).unwrap();
+        route.hand(emit(1));
+        assert_eq!(acks(&mut route), vec![(1, false)], "refused while accepting");
+        route.delivering(number, 9);
+        route.hand(accepted(9));
+        route.hand(state(true, true));
+        route.hand(state(true, false));
+        assert!(drained(&mut handed).is_empty(), "the home agent's runs do not end it");
+        route.hand(Converted::Decided { key: "other".into(), answer: Ok(said("x")) });
+        assert!(drained(&mut handed).is_empty());
+        route.hand(Converted::Decided { key: "k".into(), answer: Ok(said("answer")) });
+        let all = drained(&mut handed);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1], Handed::Ended);
+        let (_, _, _, mut handed) = route.decision("j".into()).unwrap();
+        route.hand(Converted::Decided { key: "j".into(), answer: Err(notification(json!("none"), true)) });
+        assert!(fatal(&drained(&mut handed)));
+        let (_, _, _, mut handed) = route.decision("i".into()).unwrap();
+        route.hand(state(false, false));
+        assert!(fatal(&drained(&mut handed)));
+    }
+
+    #[test]
+    fn an_enqueue_shows_nothing_until_accepted_and_holds_its_run_meanwhile() {
+        let mut route = Route::default();
+        route.hand(state(true, true));
+        let (_, _, _, mut handed) = route.own().unwrap();
+        assert!(route.enqueue(Shown::Chat(vec![said("part")])).is_some());
+        assert!(route.enqueue(Shown::Chat(vec![said("another")])).is_none(), "one at a time");
+        route.enqueue_delivering(5);
+        assert!(drained(&mut handed).is_empty(), "nothing shown before acceptance");
+        // The home agent's run ends: the run waits for the enqueue.
+        route.hand(state(true, false));
+        assert!(drained(&mut handed).is_empty());
+        route.hand(accepted(5));
+        assert_eq!(drained(&mut handed), vec![Handed::Chunks(vec![said("part")]), Handed::Ended]);
+    }
+
+    #[test]
+    fn an_enqueue_not_accepted_shows_nothing() {
+        let mut route = Route::default();
+        route.hand(state(true, true));
+        let (_, _, _, mut handed) = route.own().unwrap();
+        route.enqueue(Shown::Chat(vec![said("part")])).unwrap();
+        route.enqueue_delivering(6);
+        route.hand(Converted::Outcome { id: 6, delivery: Delivery::NotDelivered });
+        assert!(drained(&mut handed).is_empty());
+        route.enqueue(Shown::Chat(vec![said("again")])).unwrap();
+        route.enqueue_failed();
+        assert!(drained(&mut handed).is_empty());
+        assert!(route.open.as_ref().is_some_and(|open| open.enqueuing.is_none()));
+    }
+
+    #[test]
+    fn a_decision_enqueued_is_waited_for_once_accepted() {
+        let mut route = Route::default();
+        route.hand(state(true, false));
+        let (number, _, _, mut handed) = route.decision("k".into()).unwrap();
+        assert!(route.enqueue(Shown::Decision("j".into(), said("asked"))).is_none(), "not while its own is accepting");
+        route.delivering(number, 1);
+        route.hand(accepted(1));
+        assert!(route.enqueue(Shown::Chat(vec![said("chat")])).is_none(), "a decision run takes no chat");
+        route.enqueue(Shown::Decision("j".into(), said("asked"))).unwrap();
+        route.enqueue_delivering(2);
+        route.hand(accepted(2));
+        route.hand(Converted::Decided { key: "k".into(), answer: Ok(said("k answered")) });
+        assert!(!drained(&mut handed).contains(&Handed::Ended), "it waits for j too");
+        route.hand(Converted::Decided { key: "j".into(), answer: Ok(said("j answered")) });
+        assert_eq!(drained(&mut handed).last(), Some(&Handed::Ended));
+    }
+
+    #[test]
+    fn a_decision_answered_while_another_is_enqueued_waits_for_that_one() {
+        let mut route = Route::default();
+        route.hand(state(true, false));
+        let (number, _, _, mut handed) = route.decision("k".into()).unwrap();
+        route.delivering(number, 1);
+        route.hand(accepted(1));
+        route.enqueue(Shown::Decision("j".into(), said("asked"))).unwrap();
+        route.enqueue_delivering(2);
+        route.hand(Converted::Decided { key: "k".into(), answer: Ok(said("k answered")) });
+        route.hand(accepted(2));
+        assert!(!drained(&mut handed).contains(&Handed::Ended), "j was accepted: its answer is waited for");
+        route.hand(Converted::Decided { key: "j".into(), answer: Ok(said("j answered")) });
+        assert_eq!(drained(&mut handed).last(), Some(&Handed::Ended));
+        // Had j not been accepted, the run would have ended with k's answer.
+        let (number, _, _, mut handed) = route.decision("i".into()).unwrap();
+        route.delivering(number, 3);
+        route.hand(accepted(3));
+        route.enqueue(Shown::Decision("h".into(), said("asked"))).unwrap();
+        route.enqueue_delivering(4);
+        route.hand(Converted::Decided { key: "i".into(), answer: Ok(said("i answered")) });
+        route.hand(Converted::Outcome { id: 4, delivery: Delivery::NotDelivered });
+        assert_eq!(drained(&mut handed).last(), Some(&Handed::Ended));
     }
 
     #[test]
@@ -739,8 +1057,9 @@ mod tests {
         let mut route = Route::default();
         route.hand(state(true, true));
         let (_, _, _, mut handed) = route.own().unwrap();
+        route.enqueue(Shown::Chat(vec![said("part")])).unwrap();
         route.hand(state(false, false));
-        assert!(fatal(&drained(&mut handed)));
+        assert!(fatal(&drained(&mut handed)), "even with an enqueue waiting");
         assert!(!route.connected && !route.home && route.open.is_none() && route.watch.is_none());
         route.after();
         // A reconnect with the home agent mid-run asks for a run at once.
@@ -772,66 +1091,9 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_run_is_refused_unconnected_and_held_by_its_delivery() {
+    fn a_chat_run_is_refused_unconnected() {
         let mut route = Route::default();
         assert_eq!(route.chat().unwrap_err(), Refused::NotConnected);
-        route.hand(state(true, false));
-        let (number, _, _, mut handed) = route.chat().unwrap();
-        // The home agent's runs neither hold nor end a chat run waiting.
-        route.hand(state(true, true));
-        route.hand(state(true, false));
-        assert!(drained(&mut handed).is_empty());
-        route.hand(state(true, true));
-        route.delivered(number, Delivery::Delivered);
-        assert!(drained(&mut handed).is_empty(), "delivered, it is held by the home agent's run");
-        route.hand(state(true, false));
-        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
-    }
-
-    #[test]
-    fn a_chat_that_entered_a_run_begun_already_follows_it() {
-        let mut route = Route::default();
-        route.hand(state(true, false));
-        let (number, _, _, mut handed) = route.chat().unwrap();
-        route.hand(state(true, true));
-        route.after();
-        route.delivered(number, Delivery::Delivered);
-        assert!(!route.after().ask, "no run of its own: the chat run is the home agent's");
-        assert!(drained(&mut handed).is_empty());
-        route.hand(state(true, false));
-        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
-    }
-
-    #[test]
-    fn a_chat_in_a_run_ended_already_ends_at_once() {
-        let mut route = Route::default();
-        route.hand(state(true, true));
-        let (number, _, _, mut handed) = route.chat().unwrap();
-        route.after();
-        route.delivered(number, Delivery::Finished);
-        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
-        assert!(route.asking, "the home agent is in a later run still: the run of its own asked for when it began follows it");
-    }
-
-    #[test]
-    fn an_emission_into_a_chat_run_still_waiting_is_handed_to_it() {
-        let mut route = Route::default();
-        route.hand(state(true, true));
-        let (number, _, _, mut handed) = route.chat().unwrap();
-        route.after();
-        route.hand(emit(9));
-        assert_eq!(acks(&mut route), vec![(9, true)], "acknowledged once the run sends it on, not refused");
-        route.delivered(number, Delivery::Delivered);
-        assert!(matches!(drained(&mut handed).first(), Some(Handed::Emit(..))));
-    }
-
-    #[test]
-    fn a_chat_delivered_after_the_home_run_ended_ends_at_once() {
-        let mut route = Route::default();
-        route.hand(state(true, false));
-        let (number, _, _, mut handed) = route.chat().unwrap();
-        route.delivered(number, Delivery::Delivered);
-        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
     }
 
     #[test]
@@ -839,8 +1101,8 @@ mod tests {
         let mut route = Route::default();
         route.hand(state(true, false));
         let generation = route.generation;
-        route.hand(Converted::Outcome { id: 1, delivery: Delivery::Delivered });
-        assert_eq!(route.outcome(1, generation).ok(), Some(Delivery::Delivered));
+        route.hand(accepted(1));
+        assert_eq!(route.outcome(1, generation).ok(), Some(Delivery::Accepted));
         let mut waiting = route.outcome(2, generation).unwrap_err();
         route.hand(state(false, false));
         assert_eq!(waiting.try_recv(), Ok(Delivery::NotCarried));
@@ -848,28 +1110,6 @@ mod tests {
         route.hand(state(true, false));
         assert_eq!(route.outcome(3, generation).ok(), Some(Delivery::NotCarried));
         assert!(route.outcome(3, route.generation).is_err(), "a wait of this generation waits");
-    }
-
-    #[test]
-    fn a_decision_run_ends_only_by_its_answers_or_a_disconnect() {
-        let mut route = Route::default();
-        route.hand(state(true, false));
-        let (_, _, _, mut handed) = route.decision("k".into()).unwrap();
-        route.hand(state(true, true));
-        route.hand(state(true, false));
-        assert!(drained(&mut handed).is_empty(), "the home agent's runs do not end it");
-        route.hand(Converted::Decided { key: "other".into(), answer: Ok(said("x")) });
-        assert!(drained(&mut handed).is_empty());
-        route.hand(Converted::Decided { key: "k".into(), answer: Ok(said("answer")) });
-        let all = drained(&mut handed);
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[1], Handed::Ended);
-        let (_, _, _, mut handed) = route.decision("j".into()).unwrap();
-        route.hand(Converted::Decided { key: "j".into(), answer: Err(notification(json!("none"), true)) });
-        assert!(fatal(&drained(&mut handed)));
-        let (_, _, _, mut handed) = route.decision("i".into()).unwrap();
-        route.hand(state(false, false));
-        assert!(fatal(&drained(&mut handed)));
     }
 
     #[test]

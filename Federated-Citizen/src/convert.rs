@@ -4,8 +4,9 @@
 //! The rules:
 //!
 //! 1. `state` is how the link to the home agent stands, and the watch's
-//!    number; `outcome` what became of a delivery; `decided` the home
-//!    agent's answer to a structured decision ([`pump`](crate::pump)).
+//!    number; `outcome` what became of a delivery; `placed` where an
+//!    accepted chat went; `decided` the home agent's answer to a
+//!    structured decision ([`pump`](crate::pump)).
 //! 2. What the home agent does is an emission, under the id the agent
 //!    acknowledges it by: `tool_call` is the agent's tool call, under the
 //!    passport's id for the call, and `tool_result` the tool's response
@@ -31,6 +32,7 @@ use serde_json::{Value, json};
 enum Item {
     State { connected: bool, home: bool, watch: u64 },
     Outcome { id: u64, result: String },
+    Placed { id: u64, going: bool },
     Decided { key: String, decisions: Option<Value> },
     ToolCall { id: u64, call: String, name: String, arguments: Value },
     ToolResult { id: u64, call: String, result: Value },
@@ -44,11 +46,8 @@ enum Item {
 /// What became of a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// It is in a run the home agent is still in, whether it began the
-    /// run or not; or, for a decision, the home agent has it.
-    Delivered,
-    /// It reached the home agent, in a run that has ended already.
-    Finished,
+    /// The home agent's program accepted it.
+    Accepted,
     /// The link was lost before the home agent had it.
     NotCarried,
     /// The home agent could not be messaged.
@@ -59,7 +58,7 @@ impl Delivery {
     /// A failure's kind, as a refusal names it; `None` for a success.
     pub fn failure(self) -> Option<&'static str> {
         match self {
-            Delivery::Delivered | Delivery::Finished => None,
+            Delivery::Accepted => None,
             Delivery::NotCarried => Some("not_carried"),
             Delivery::NotDelivered => Some("not_delivered"),
         }
@@ -67,8 +66,7 @@ impl Delivery {
 
     fn of(result: &str) -> Delivery {
         match result {
-            "delivered" => Delivery::Delivered,
-            "finished" => Delivery::Finished,
+            "accepted" => Delivery::Accepted,
             "not_carried" => Delivery::NotCarried,
             _ => Delivery::NotDelivered,
         }
@@ -82,6 +80,9 @@ pub enum Converted {
     State { connected: bool, home: bool, watch: u64 },
     /// Rule 1: what became of the delivery of the id.
     Outcome { id: u64, delivery: Delivery },
+    /// Rule 1: where the accepted chat of the id went: whether the home
+    /// agent's run it is in is still going.
+    Placed { id: u64, going: bool },
     /// Rules 1 and 4: the answer to the decision of the key, or the fatal
     /// notification of none.
     Decided { key: String, answer: Result<AgenticLoopChunk, AgenticLoopChunk> },
@@ -127,6 +128,7 @@ pub fn convert(data: &str) -> Converted {
     let (id, chunk) = match item {
         Item::State { connected, home, watch } => return Converted::State { connected, home, watch },
         Item::Outcome { id, result } => return Converted::Outcome { id, delivery: Delivery::of(&result) },
+        Item::Placed { id, going } => return Converted::Placed { id, going },
         Item::Decided { key, decisions } => {
             let answer = answer(&key, decisions);
             return Converted::Decided { key, answer };
@@ -160,7 +162,8 @@ mod tests {
     #[test]
     fn the_link_and_the_deliveries_are_read() {
         assert_eq!(convert(r#"{"type":"state","connected":true,"home":false,"watch":2}"#), Converted::State { connected: true, home: false, watch: 2 });
-        assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"finished"}"#), Converted::Outcome { id: 4, delivery: Delivery::Finished });
+        assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"accepted"}"#), Converted::Outcome { id: 4, delivery: Delivery::Accepted });
+        assert_eq!(convert(r#"{"type":"placed","id":4,"going":true}"#), Converted::Placed { id: 4, going: true });
         assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"not_carried"}"#), Converted::Outcome { id: 4, delivery: Delivery::NotCarried });
     }
 
