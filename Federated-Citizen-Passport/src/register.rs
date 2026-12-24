@@ -102,7 +102,6 @@ pub async fn register(Json(request): Json<register::request::Request>) -> Result
     }
     // Rule 5.
     tokio::spawn(crate::link::run());
-    tokio::spawn(crate::runs::run());
     // Rule 4.
     Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions })))
 }

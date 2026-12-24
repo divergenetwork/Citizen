@@ -1,41 +1,45 @@
 //! The link to the citizen: held open for as long as the passport lives,
-//! and what comes down it, delivered to the agent.
+//! and everything carried over it.
 //!
 //! The rules:
 //!
-//! 1. **The link is made, and made again, for ever.** The citizen's
-//!    gateway is found ([`remote::gateway`]), and two streams opened on it:
-//!    the deliveries, and the citizen's tools' notifications. While both
-//!    are open the passport is connected ([`connected`]). When either
-//!    ends, or neither can be opened, it is not, and the link is made
-//!    again after [`RETRY`]. Its failing never fails the agent.
-//! 2. **On connecting**, the citizen's tools and resources are listed,
-//!    the agent is told the lists changed, and the citizen is told how the
-//!    agent's runs stand ([`runs::announce`]). On disconnecting, the agent
-//!    is told the lists changed: the citizen's tools are gone from them.
-//! 3. **A chat delivery** is each of its messages, sent to the agent
+//! 1. **One link is one session**, made, and made again after [`RETRY`],
+//!    for as long as the passport lives. A session is four things, and
+//!    ends when any of them does: the citizen's gateway found
+//!    ([`remote::gateway`]); its deliveries and its notifications, two
+//!    streams opened on it; and the agent's log, watched. While a session
+//!    lasts, the passport is connected ([`connected`]); its failing never
+//!    fails the agent.
+//! 2. **Each link has its number**, which the gateway says first on the
+//!    deliveries. Everything the session reports carries it, and goes one
+//!    at a time, in the order it was observed ([`Report`]).
+//! 3. **The agent's log is the only word on its runs** ([`runs`]). Read to
+//!    where it stands, then followed: the citizen is told how the agent's
+//!    runs stand, then each begin and end, in the log's order.
+//! 4. **A chat delivery** is each of its messages, sent to the agent
 //!    between `<Citizen-{id}>` and `</Citizen-{id}>`, `{id}` the
-//!    civilization's. It is `delivered` once each is, and `not_delivered`
-//!    at the first that is not.
-//! 4. **A structured decision** is `not_delivered` where the passport's
-//!    `structured_decisions` is `false`. Otherwise it is sent to the agent
-//!    as it came, watched: `delivered` once the agent has it, then its
-//!    answer, the agent's own, or none where the agent's run ended
-//!    without one ([`answered`]).
-//! 5. **The citizen's notifications** go to the agent: a list changed is
-//!    listed again first, and then said.
-//! 6. **Each link has its number**, which the gateway says first on the
-//!    deliveries. What the passport tells the citizen of the agent's runs,
-//!    and an answer to a structured decision, carries the number of the
-//!    link it is told by; the gateway ignores a link's that is gone.
-//! 7. **A request made over a link ends with it** ([`guarded`]): a call,
-//!    a read, a send waiting when the link is lost is answered at once
-//!    that it was lost.
+//!    civilization's, each watched only to learn the key the civilization
+//!    gave it. It is `delivered` once the log shows each in a run, the
+//!    first having begun the run; `joined` where the first entered a run
+//!    begun already; `not_delivered` at the first that could not be sent.
+//! 5. **A structured decision** is `not_delivered` where the passport's
+//!    `structured_decisions` is `false`. Otherwise it is sent as it came,
+//!    watched: `delivered` once the agent has it, then the agent's answer,
+//!    or none where its run ended without one ([`answered`]). It is not
+//!    kept in step with the runs.
+//! 6. **On connecting**, the citizen's tools and resources are listed, and
+//!    the agent is told the lists changed; on disconnecting, it is told
+//!    again: the citizen's tools are gone from them. The citizen's own
+//!    notifications go to the agent, a list changed listed again first.
+//! 7. **A request made over a link ends with it** ([`guarded`]).
 
-use std::sync::LazyLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use diverge_sdk::civilization::endpoints::agents::message;
+use diverge_sdk::civilization::endpoints::logs;
+use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::civilization::reference;
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
 use diverge_sdk::shared::containers::structured_decisions::Decision;
@@ -43,19 +47,24 @@ use futures_util::StreamExt as _;
 use rmcp::model::{ContentBlock, Resource, ResourceListChangedNotification, ServerNotification, Tool, ToolListChangedNotification};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, watch};
-
-use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::peers::PEERS;
 use crate::remote;
 use crate::runs::{self, Told};
 use crate::{civilization, register};
 
-/// How long after the link is lost it is made again (rule 1).
+/// How long after a session ends another is made (rule 1).
 pub const RETRY: Duration = Duration::from_secs(5);
 
-/// One link: its number (rule 6), and the citizen's gateway.
+/// How many of the log's last entries are read first (rule 3).
+const LAST: u64 = 64;
+
+/// How many keys seen in the log before their delivery learned them are
+/// kept (rule 4).
+const SEEN: usize = 256;
+
+/// One link: its number (rule 2), and the citizen's gateway.
 #[derive(Debug, Clone)]
 pub struct Connection {
     /// The link's number, as the gateway gave it.
@@ -67,7 +76,7 @@ pub struct Connection {
 /// The link, while the passport is connected (rule 1).
 static CONNECTED: LazyLock<watch::Sender<Option<Connection>>> = LazyLock::new(|| watch::Sender::new(None));
 
-/// The citizen's tools and resources, as last listed (rule 2).
+/// The citizen's tools and resources, as last listed (rule 6).
 pub static TOOLS: Mutex<Vec<Tool>> = Mutex::const_new(Vec::new());
 pub static RESOURCES: Mutex<Vec<Resource>> = Mutex::const_new(Vec::new());
 
@@ -98,6 +107,117 @@ enum Delivery {
     Decision { id: u64, decision: Decision },
 }
 
+/// What a session reports to the citizen (rule 2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Report {
+    /// Whether the agent is in a run.
+    Run(bool),
+    /// What became of a delivery.
+    Outcome { id: u64, outcome: &'static str },
+    /// The agent's answer to a decision, or none.
+    Decided { key: String, decisions: Option<Value> },
+}
+
+impl Report {
+    /// Where it goes, and what it says, by the link of the number.
+    fn written(&self, link: u64) -> (&'static str, Value) {
+        match self {
+            Report::Run(running) => ("/api/passport/run", json!({ "link": link, "running": running })),
+            Report::Outcome { id, outcome } => ("/api/passport/outcome", json!({ "link": link, "id": id, "outcome": outcome })),
+            Report::Decided { key, decisions } => ("/api/passport/decided", json!({ "link": link, "key": key, "decisions": decisions })),
+        }
+    }
+}
+
+/// A chat delivery not yet seen whole in the log (rule 4).
+#[derive(Debug)]
+struct Chat {
+    /// How many messages it is.
+    needed: usize,
+    /// How many the log has shown.
+    shown: usize,
+    /// Whether the first shown began the run.
+    began: Option<bool>,
+}
+
+/// The chat deliveries a session waits to see in the log (rule 4).
+#[derive(Debug, Default)]
+pub struct Pending {
+    /// By delivery id.
+    chats: HashMap<u64, Chat>,
+    /// The delivery each learned key is of.
+    keys: HashMap<String, u64>,
+    /// Keys the log showed before their delivery learned them, and whether
+    /// each began the run, oldest first.
+    seen: VecDeque<(String, bool)>,
+}
+
+impl Pending {
+    /// A chat delivery of `needed` messages, waited for.
+    pub fn expect(&mut self, id: u64, needed: usize) {
+        self.chats.insert(id, Chat { needed, shown: 0, began: None });
+    }
+
+    /// One message of the delivery shown in the log; its outcome, once
+    /// every one is.
+    fn shown(&mut self, id: u64, began: bool) -> Option<Report> {
+        let chat = self.chats.get_mut(&id)?;
+        chat.shown += 1;
+        let first = *chat.began.get_or_insert(began);
+        if chat.shown < chat.needed {
+            return None;
+        }
+        self.chats.remove(&id);
+        Some(Report::Outcome { id, outcome: if first { "delivered" } else { "joined" } })
+    }
+
+    /// The key of one of the delivery's messages, learned.
+    pub fn learned(&mut self, id: u64, key: String) -> Option<Report> {
+        if let Some(at) = self.seen.iter().position(|(seen, _)| *seen == key) {
+            let (_, began) = self.seen.remove(at)?;
+            return self.shown(id, began);
+        }
+        self.keys.insert(key, id);
+        None
+    }
+
+    /// The log shows the message of the key.
+    pub fn logged(&mut self, key: String, began: bool) -> Option<Report> {
+        if let Some(id) = self.keys.remove(&key) {
+            return self.shown(id, began);
+        }
+        if self.seen.len() >= SEEN {
+            self.seen.pop_front();
+        }
+        self.seen.push_back((key, began));
+        None
+    }
+
+    /// The delivery could not be sent: its outcome, where it was still
+    /// waited for.
+    pub fn failed(&mut self, id: u64) -> Option<Report> {
+        self.keys.retain(|_, of| *of != id);
+        self.chats.remove(&id).map(|_| Report::Outcome { id, outcome: "not_delivered" })
+    }
+}
+
+/// One session's own (rules 1 and 2).
+#[derive(Clone)]
+struct Session {
+    /// Where its reports go, to be sent in order.
+    reports: mpsc::UnboundedSender<Report>,
+    /// Its chat deliveries waited for.
+    pending: Arc<Mutex<Pending>>,
+}
+
+impl Session {
+    fn report(&self, report: Option<Report>) {
+        if let Some(report) = report {
+            let _ = self.reports.send(report);
+        }
+    }
+}
+
 /// Rule 1: the link, for as long as the passport lives.
 pub async fn run() {
     loop {
@@ -109,13 +229,13 @@ pub async fn run() {
     }
 }
 
-/// Rule 2: the agent told its lists changed.
+/// Rule 6: the agent told its lists changed.
 async fn lists_changed() {
     PEERS.broadcast(ServerNotification::ToolListChangedNotification(ToolListChangedNotification::default())).await;
     PEERS.broadcast(ServerNotification::ResourceListChangedNotification(ResourceListChangedNotification::default())).await;
 }
 
-/// Rule 2: disconnected.
+/// Rule 6: disconnected.
 async fn disconnected() {
     if CONNECTED.send_replace(None).is_some() {
         TOOLS.lock().await.clear();
@@ -124,7 +244,7 @@ async fn disconnected() {
     }
 }
 
-/// Rule 2: the citizen's tools listed again.
+/// Rule 6: the citizen's tools listed again.
 async fn refresh_tools(gateway: &reference::Tool) {
     if let Ok(answer) = remote::ask(gateway, "/api/passport/tools/list", &json!({})).await
         && let Some(tools) = answer.pointer("/result/tools").and_then(|tools| serde_json::from_value::<Vec<Tool>>(tools.clone()).ok())
@@ -133,7 +253,7 @@ async fn refresh_tools(gateway: &reference::Tool) {
     }
 }
 
-/// Rule 2: the citizen's resources listed again.
+/// Rule 6: the citizen's resources listed again.
 async fn refresh_resources(gateway: &reference::Tool) {
     if let Ok(answer) = remote::ask(gateway, "/api/passport/resources/list", &json!({})).await
         && let Some(resources) = answer.pointer("/result/resources").and_then(|resources| serde_json::from_value::<Vec<Resource>>(resources.clone()).ok())
@@ -142,18 +262,20 @@ async fn refresh_resources(gateway: &reference::Tool) {
     }
 }
 
-/// Rule 4 of [`runs`]: the citizen told of the agent's runs, while
-/// connected.
-pub async fn tell(told: Told) {
-    if let Some(connection) = connected()
-        && let Err(why) = remote::ask(&connection.gateway, "/api/passport/run", &told.body(connection.link)).await
-    {
-        eprintln!("link: the citizen was not told of the agent's run: {why}");
+/// Rule 2: the session's reports, sent one at a time, in order, for as
+/// long as anything of the session can report.
+async fn reporting(connection: Connection, mut reports: mpsc::UnboundedReceiver<Report>) {
+    while let Some(report) = reports.recv().await {
+        let (path, body) = report.written(connection.link);
+        if let Err(why) = remote::ask(&connection.gateway, path, &body).await {
+            eprintln!("link: a report was not made: {why}");
+        }
     }
 }
 
-/// Rule 1: one link, until it is lost.
+/// Rule 1: one session, until it ends.
 async fn linked() -> Result<(), String> {
+    let registered = register::registered().ok_or("the passport is not registered")?;
     let gateway = remote::gateway().await?;
     let opened = |path: &'static str| {
         let gateway = gateway.clone();
@@ -162,7 +284,7 @@ async fn linked() -> Result<(), String> {
     let mut deliveries = opened("/api/passport/messages").await?;
     let mut notifications = opened("/api/passport/notifications").await?;
     let (mut delivered, mut noticed): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
-    // Rule 6: the link's number, first.
+    // Rule 2: the link's number, first.
     let mut first: Vec<String> = Vec::new();
     while first.is_empty() {
         let Some(Ok(Frame::Body(bytes))) = deliveries.next().await else { return Err("the citizen's deliveries ended before they began".to_string()) };
@@ -172,29 +294,41 @@ async fn linked() -> Result<(), String> {
     let Ok(Delivery::Hello { link }) = serde_json::from_str::<Delivery>(&first.remove(0)) else {
         return Err("the citizen's gateway did not say the link's number first".to_string());
     };
+    // Rule 3: the agent's log.
+    let handle = civilization::handle().await?;
+    let request: logs::client::request::Frame = serde_json::from_value(json!({
+        "of": { "type": "agent", "template": registered.agent.template, "index": registered.agent.index },
+        "last": LAST,
+        "watch": true,
+    }))
+    .map_err(|error| error.to_string())?;
+    let (mut entries, _cancel) = match logs::client::execute::execute(&handle, &request).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            civilization::forget().await;
+            return Err(format!("the agent's log was not watched: {error}"));
+        }
+    };
+    // Connected (rule 1).
     let connection = Connection { link, gateway: gateway.clone() };
-    // Rule 2.
-    CONNECTED.send_replace(Some(connection.clone()));
+    let (reports, queued) = mpsc::unbounded_channel();
+    tokio::spawn(reporting(connection.clone(), queued));
+    let session = Session { reports, pending: Arc::new(Mutex::new(Pending::default())) };
+    CONNECTED.send_replace(Some(connection));
     tokio::join!(refresh_tools(&gateway), refresh_resources(&gateway));
     lists_changed().await;
-    tell(runs::announce().await).await;
     for data in first {
-        if let Ok(delivery) = serde_json::from_str::<Delivery>(&data) {
-            tokio::spawn(deliver(connection.clone(), delivery));
-        }
+        handed(&session, &data);
     }
+    let mut state = runs::State::default();
+    let mut live = false;
     loop {
         tokio::select! {
             frame = deliveries.next() => {
                 let Some(Ok(Frame::Body(bytes))) = frame else { return Err("the citizen's deliveries ended".to_string()) };
                 delivered.extend_from_slice(&bytes);
                 for data in remote::events(&mut delivered) {
-                    match serde_json::from_str::<Delivery>(&data) {
-                        Ok(delivery) => {
-                            tokio::spawn(deliver(connection.clone(), delivery));
-                        }
-                        Err(error) => eprintln!("link: a delivery was not one: {error}"),
-                    }
+                    handed(&session, &data);
                 }
             }
             frame = notifications.next() => {
@@ -204,11 +338,51 @@ async fn linked() -> Result<(), String> {
                     notified(&gateway, &data).await;
                 }
             }
+            frame = entries.next() => {
+                let frame = frame.ok_or("the agent's log ended")?.map_err(|error| format!("the agent's log failed: {error}"))?;
+                match frame {
+                    logs::server::response::Frame::Item(entry) => {
+                        let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
+                        let Some(entry) = runs::item(&entry) else { continue };
+                        for told in runs::step(&mut state, entry, &registered.template) {
+                            if !live {
+                                continue;
+                            }
+                            match told {
+                                Told::Begin => session.report(Some(Report::Run(true))),
+                                Told::End => session.report(Some(Report::Run(false))),
+                                Told::Message { key, began } => {
+                                    let report = session.pending.lock().await.logged(key, began);
+                                    session.report(report);
+                                }
+                            }
+                        }
+                    }
+                    // Rule 3: where the agent's runs stand, then followed.
+                    logs::server::response::Frame::Watch => {
+                        live = true;
+                        session.report(Some(Report::Run(state.running.is_some())));
+                    }
+                    logs::server::response::Frame::Forbidden => return Err("the passport may not read its agent's log".to_string()),
+                    logs::server::response::Frame::Error(error) => return Err(error.0.to_string()),
+                }
+            }
         }
     }
 }
 
-/// Rule 5.
+/// One delivery, handed to its own task.
+fn handed(session: &Session, data: &str) {
+    match serde_json::from_str::<Delivery>(data) {
+        Ok(Delivery::Hello { .. }) => {}
+        Ok(delivery) => {
+            tokio::spawn(deliver(session.clone(), delivery));
+        }
+        Err(error) => eprintln!("link: a delivery was not one: {error}"),
+    }
+}
+
+/// Rule 6: one of the citizen's notifications.
 async fn notified(gateway: &reference::Tool, data: &str) {
     let Ok(notification) = serde_json::from_str::<ServerNotification>(data) else { return };
     match notification {
@@ -225,7 +399,7 @@ fn agent() -> Result<message::client::request::Recipient, String> {
     Ok(message::client::request::Recipient::Here(registered.agent.reference()))
 }
 
-/// Rule 3: one message, between the civilization's tags.
+/// Rule 4: one message, between the civilization's tags.
 pub fn wrapped(civilization: &str, content: &[ContentBlock]) -> Vec<ContentBlock> {
     let mut wrapped = vec![ContentBlock::text(format!("<Citizen-{civilization}>"))];
     wrapped.extend(content.iter().cloned());
@@ -233,86 +407,108 @@ pub fn wrapped(civilization: &str, content: &[ContentBlock]) -> Vec<ContentBlock
     wrapped
 }
 
-/// Rules 3 and 4: one delivery, and what became of it told back.
-async fn deliver(connection: Connection, delivery: Delivery) {
-    let gateway = connection.gateway;
-    let outcome = |id: u64, delivered: bool| json!({ "id": id, "outcome": if delivered { "delivered" } else { "not_delivered" } });
-    match delivery {
-        Delivery::Chat { id, messages } => {
-            let delivered = chat(&messages).await;
-            let _ = remote::ask(&gateway, "/api/passport/outcome", &outcome(id, delivered)).await;
+/// One message to the agent, watched: its stream, and what keeps it open.
+async fn watched(message: message::client::request::Message) -> Option<(message::client::execute::ExecuteStream, impl Send + 'static)> {
+    let handle = civilization::handle().await.ok()?;
+    let request = message::client::request::Frame { agent: agent().ok()?, account: None, message, watch: Some(true), relay: None };
+    match message::client::execute::watch(&handle, &request).await {
+        Ok(opened) => Some(opened),
+        Err(_) => {
+            civilization::forget().await;
+            None
         }
+    }
+}
+
+/// One frame of a watched message: `Ok(None)` for its delivery, the item
+/// of an entry, or `Err` where the watch has ended.
+fn entry_item(frame: message::server::response::Frame) -> Result<Option<Value>, ()> {
+    match frame {
+        message::server::response::Frame::Delivered => Ok(None),
+        message::server::response::Frame::Item(entry) => {
+            let entry = serde_json::to_value(&entry).map_err(|_| ())?;
+            Ok(runs::item(&entry).cloned())
+        }
+        _ => Err(()),
+    }
+}
+
+/// Rules 4 and 5: one delivery.
+async fn deliver(session: Session, delivery: Delivery) {
+    match delivery {
+        Delivery::Hello { .. } => {}
+        Delivery::Chat { id, messages } => chat(&session, id, messages).await,
         Delivery::Decision { id, decision } => {
             let taken = register::registered().is_some_and(|registered| registered.arguments.structured_decisions);
             if !taken {
-                let _ = remote::ask(&gateway, "/api/passport/outcome", &outcome(id, false)).await;
+                session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
                 return;
             }
-            decide(&gateway, connection.link, id, decision, outcome).await;
+            decide(&session, id, decision).await;
         }
-        Delivery::Hello { .. } => {}
     }
 }
 
-/// Rule 3: each message sent; whether each was delivered.
-async fn chat(messages: &[Message]) -> bool {
-    let Some(registered) = register::registered() else { return false };
-    let civilization = registered.arguments.civilization.to_string();
-    let Ok(agent) = agent() else { return false };
-    let Ok(handle) = civilization::handle().await else { return false };
-    for sent in messages {
-        let request = message::client::request::Frame { agent: agent.clone(), account: None, message: message::client::request::Message::Chat { content: wrapped(&civilization, &sent.content) }, watch: None, relay: None };
-        match message::client::execute::execute(&handle, &request).await {
-            Ok(message::server::response::Frame::Delivered) => {}
-            Ok(_) => return false,
-            Err(_) => {
-                civilization::forget().await;
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Rule 4: a structured decision sent, watched, and its answer told.
-async fn decide(gateway: &reference::Tool, link: u64, id: u64, decision: Decision, outcome: impl Fn(u64, bool) -> Value) {
-    let not_delivered = || async { remote::ask(gateway, "/api/passport/outcome", &outcome(id, false)).await };
-    let (Ok(agent), Ok(handle)) = (agent(), civilization::handle().await) else {
-        let _ = not_delivered().await;
+/// Rule 4: each message sent, its key learned, and the rest of its watch
+/// read to its end.
+async fn chat(session: &Session, id: u64, messages: Vec<Message>) {
+    let civilization = register::registered().map(|registered| registered.arguments.civilization.to_string());
+    let (Some(civilization), false) = (civilization, messages.is_empty()) else {
+        session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
         return;
     };
-    let request = message::client::request::Frame {
-        agent,
-        account: None,
-        message: message::client::request::Message::StructuredDecisions { content: decision.content.clone(), questions: decision.questions.clone() },
-        watch: Some(true),
-        relay: None,
-    };
-    let Ok((mut frames, _cancel)) = message::client::execute::watch(&handle, &request).await else {
-        civilization::forget().await;
-        let _ = not_delivered().await;
+    session.pending.lock().await.expect(id, messages.len());
+    for sent in messages {
+        let message = message::client::request::Message::Chat { content: wrapped(&civilization, &sent.content) };
+        let Some((mut frames, keep)) = watched(message).await else {
+            let report = session.pending.lock().await.failed(id);
+            session.report(report);
+            return;
+        };
+        let mut key = None;
+        while let Some(Ok(frame)) = frames.next().await {
+            match entry_item(frame) {
+                Ok(Some(item)) => {
+                    if let Some(found) = item.get("key").and_then(Value::as_str) {
+                        key = Some(found.to_string());
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => break,
+            }
+        }
+        let Some(key) = key else {
+            let report = session.pending.lock().await.failed(id);
+            session.report(report);
+            return;
+        };
+        let report = session.pending.lock().await.learned(id, key);
+        session.report(report);
+        tokio::spawn(async move {
+            let _keep = keep;
+            while frames.next().await.is_some() {}
+        });
+    }
+}
+
+/// Rule 5: a decision sent, watched, and its answer reported.
+async fn decide(session: &Session, id: u64, decision: Decision) {
+    let message = message::client::request::Message::StructuredDecisions { content: decision.content.clone(), questions: decision.questions.clone() };
+    let Some((mut frames, _keep)) = watched(message).await else {
+        session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
         return;
     };
     let mut told = false;
     let mut asked: Option<Value> = None;
     let mut decisions: Option<Value> = None;
     while let Some(Ok(frame)) = frames.next().await {
-        let entry = match frame {
-            message::server::response::Frame::Delivered => None,
-            message::server::response::Frame::Item(entry) => serde_json::to_value(&entry).ok(),
-            message::server::response::Frame::Dropped => break,
-            _ if !told => {
-                let _ = not_delivered().await;
-                return;
-            }
-            _ => break,
-        };
+        let Ok(item) = entry_item(frame) else { break };
         if !told {
             told = true;
-            let _ = remote::ask(gateway, "/api/passport/outcome", &outcome(id, true)).await;
+            session.report(Some(Report::Outcome { id, outcome: "delivered" }));
         }
-        let Some(entry) = entry else { continue };
-        let item = entry.as_object().filter(|object| object.len() == 1).and_then(|object| object.values().next()).cloned().unwrap_or(entry);
+        let Some(item) = item else { continue };
         match item.get("type").and_then(Value::as_str) {
             Some("user_structured_decisions") if asked.is_none() => asked = item.get("id").cloned(),
             Some("structured_decisions_response") if asked.is_some() && item.get("id") == asked.as_ref() => {
@@ -323,13 +519,13 @@ async fn decide(gateway: &reference::Tool, link: u64, id: u64, decision: Decisio
         }
     }
     if !told {
-        let _ = not_delivered().await;
+        session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
         return;
     }
-    let _ = remote::ask(gateway, "/api/passport/decided", &json!({ "link": link, "key": decision.key, "decisions": decisions })).await;
+    session.report(Some(Report::Decided { key: decision.key, decisions }));
 }
 
-/// Rule 4: the agent's answers, as a run's response says them: each
+/// Rule 5: the agent's answers, as a run's response says them: each
 /// without the choice or the score the civilization worked out from it.
 pub fn answered(decisions: &Value) -> Value {
     let Some(decisions) = decisions.as_object() else { return decisions.clone() };
@@ -362,6 +558,36 @@ mod tests {
     fn answers_lose_what_was_worked_out() {
         let decisions = json!({ "q1": { "choice": "a", "probabilities": { "a": "0.7", "b": "0.3" } }, "q2": { "score": "0.5", "probabilities": ["0.5", "0.5"] }, "q3": { "noul": "0.2" } });
         assert_eq!(answered(&decisions), json!({ "q1": { "probabilities": { "a": "0.7", "b": "0.3" } }, "q2": { "probabilities": ["0.5", "0.5"] }, "q3": { "noul": "0.2" } }));
+    }
+
+    #[test]
+    fn a_delivery_is_whole_once_the_log_shows_every_message() {
+        let mut pending = Pending::default();
+        pending.expect(1, 2);
+        assert_eq!(pending.learned(1, "a".into()), None);
+        assert_eq!(pending.logged("a".into(), true), None, "one of two");
+        // The second is in the log before its key is learned.
+        assert_eq!(pending.logged("b".into(), false), None);
+        assert_eq!(pending.learned(1, "b".into()), Some(Report::Outcome { id: 1, outcome: "delivered" }), "the first began the run");
+        pending.expect(2, 1);
+        pending.learned(2, "c".into());
+        assert_eq!(pending.logged("c".into(), false), Some(Report::Outcome { id: 2, outcome: "joined" }));
+    }
+
+    #[test]
+    fn a_delivery_not_sent_is_not_delivered_once() {
+        let mut pending = Pending::default();
+        pending.expect(3, 2);
+        pending.learned(3, "d".into());
+        assert_eq!(pending.failed(3), Some(Report::Outcome { id: 3, outcome: "not_delivered" }));
+        assert_eq!(pending.failed(3), None);
+        assert_eq!(pending.logged("d".into(), true), None, "a key of a failed delivery is nobody's");
+    }
+
+    #[test]
+    fn reports_carry_their_link() {
+        assert_eq!(Report::Run(true).written(4), ("/api/passport/run", json!({ "link": 4, "running": true })));
+        assert_eq!(Report::Outcome { id: 2, outcome: "joined" }.written(4).1, json!({ "link": 4, "id": 2, "outcome": "joined" }));
     }
 
     #[tokio::test]
