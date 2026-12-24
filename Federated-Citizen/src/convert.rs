@@ -44,11 +44,11 @@ enum Item {
 /// What became of a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// It reached the home agent, beginning its run; or, for a decision,
-    /// the home agent has it.
+    /// It is in a run the home agent is still in, whether it began the
+    /// run or not; or, for a decision, the home agent has it.
     Delivered,
-    /// It reached the home agent, in a run it was in already.
-    Joined,
+    /// It reached the home agent, in a run that has ended already.
+    Finished,
     /// The link was lost before the home agent had it.
     NotCarried,
     /// The home agent could not be messaged.
@@ -59,7 +59,7 @@ impl Delivery {
     /// A failure's kind, as a refusal names it; `None` for a success.
     pub fn failure(self) -> Option<&'static str> {
         match self {
-            Delivery::Delivered | Delivery::Joined => None,
+            Delivery::Delivered | Delivery::Finished => None,
             Delivery::NotCarried => Some("not_carried"),
             Delivery::NotDelivered => Some("not_delivered"),
         }
@@ -68,7 +68,7 @@ impl Delivery {
     fn of(result: &str) -> Delivery {
         match result {
             "delivered" => Delivery::Delivered,
-            "joined" => Delivery::Joined,
+            "finished" => Delivery::Finished,
             "not_carried" => Delivery::NotCarried,
             _ => Delivery::NotDelivered,
         }
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn the_link_and_the_deliveries_are_read() {
         assert_eq!(convert(r#"{"type":"state","connected":true,"home":false,"watch":2}"#), Converted::State { connected: true, home: false, watch: 2 });
-        assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"joined"}"#), Converted::Outcome { id: 4, delivery: Delivery::Joined });
+        assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"finished"}"#), Converted::Outcome { id: 4, delivery: Delivery::Finished });
         assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"not_carried"}"#), Converted::Outcome { id: 4, delivery: Delivery::NotCarried });
     }
 

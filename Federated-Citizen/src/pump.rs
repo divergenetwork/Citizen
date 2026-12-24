@@ -17,9 +17,11 @@
 //!    notification. The home agent's run ending ends a chat run that was
 //!    delivered, and a run of the agent's own; it does not end a decision
 //!    run, nor a chat run still waiting.
-//! 3. **A chat delivered `joined`** joined a run the home agent was in
-//!    already: its run ends once its message is said, and the home
-//!    agent's run is followed in a run of the agent's own.
+//! 3. **A chat run follows the home agent's run its message is in**,
+//!    whether the message began that run or entered it begun already:
+//!    `delivered` says that run is still going, and it ends when that run
+//!    does. `finished` says it has ended already: the chat run ends once
+//!    its message is said.
 //! 4. **A decision run ends with its answers**: each answer said; none,
 //!    or an answer that is not one, ends it with a fatal notification.
 //! 5. **A run of the agent's own is asked for only while it is wanted**:
@@ -342,7 +344,7 @@ impl Route {
     /// Rules 2 and 3: the chat run of the number's delivery came out so.
     pub fn delivered(&mut self, number: u64, delivery: Delivery) {
         if self.open.as_ref().is_some_and(|open| open.number == number) {
-            if delivery == Delivery::Joined || !self.home {
+            if delivery == Delivery::Finished || !self.home {
                 self.end(Handed::Ended);
             } else if let Some(open) = self.open.as_mut() {
                 open.kind = Kind::Chat { waiting: false };
@@ -787,15 +789,40 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_that_joined_ends_its_run_and_a_run_of_its_own_follows() {
+    fn a_chat_that_entered_a_run_begun_already_follows_it() {
         let mut route = Route::default();
         route.hand(state(true, false));
         let (number, _, _, mut handed) = route.chat().unwrap();
         route.hand(state(true, true));
         route.after();
-        route.delivered(number, Delivery::Joined);
-        assert!(route.after().ask, "a run of its own follows the home agent's");
+        route.delivered(number, Delivery::Delivered);
+        assert!(!route.after().ask, "no run of its own: the chat run is the home agent's");
+        assert!(drained(&mut handed).is_empty());
+        route.hand(state(true, false));
         assert_eq!(drained(&mut handed), vec![Handed::Ended]);
+    }
+
+    #[test]
+    fn a_chat_in_a_run_ended_already_ends_at_once() {
+        let mut route = Route::default();
+        route.hand(state(true, true));
+        let (number, _, _, mut handed) = route.chat().unwrap();
+        route.after();
+        route.delivered(number, Delivery::Finished);
+        assert_eq!(drained(&mut handed), vec![Handed::Ended]);
+        assert!(route.asking, "the home agent is in a later run still: the run of its own asked for when it began follows it");
+    }
+
+    #[test]
+    fn an_emission_into_a_chat_run_still_waiting_is_handed_to_it() {
+        let mut route = Route::default();
+        route.hand(state(true, true));
+        let (number, _, _, mut handed) = route.chat().unwrap();
+        route.after();
+        route.hand(emit(9));
+        assert_eq!(acks(&mut route), vec![(9, true)], "acknowledged once the run sends it on, not refused");
+        route.delivered(number, Delivery::Delivered);
+        assert!(matches!(drained(&mut handed).first(), Some(Handed::Emit(..))));
     }
 
     #[test]

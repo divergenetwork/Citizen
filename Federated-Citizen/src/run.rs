@@ -9,7 +9,7 @@
 //!    `not_connected`, at once.
 //! 2. **A chat run is answered only once its messages reached the home
 //!    agent**: they are delivered, and the run waits for what became of
-//!    them. `delivered` and `joined` open the run; `not_carried` and
+//!    them. `delivered` and `finished` open the run; `not_carried` and
 //!    `not_delivered` are its `502`, of that kind; a gateway not reached,
 //!    `gateway`.
 //! 3. **A structured decision** is `400`, `content`, where the agent's
