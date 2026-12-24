@@ -1,0 +1,39 @@
+# The image `federated-citizen`: an agent of one civilization, standing
+# here as a citizen of this one; its runs are its home agent's.
+[package]
+name = "federated-citizen"
+publish = false
+# The image's version: what a release tags it with.
+version = "1.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "federated-citizen"
+path = "src/main.rs"
+
+[dependencies]
+# The container's contract with the proxy beside it (registration, the
+# run, the queue, the civilization connection) and the civilization's API
+# request the agent reaches its gateway by.
+diverge-sdk = { workspace = true }
+# The run, as a stream of events.
+async-stream = { workspace = true }
+# The program's door: an HTTP server on the loopback the proxy dials.
+axum = { workspace = true }
+# The gateway's answer, as a stream.
+futures-util = { workspace = true }
+# The content a tool's result and a message are made of.
+rmcp = { workspace = true }
+# `--schema` states the arguments'.
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The id of the gateway template the agent declares, as the civilization
+# names it: the SHA-256 of the template's canonical bytes, in
+# hexadecimal. The same versions the civilization hashes with.
+sha2 = { version = "=0.11.1" }
+hex = { version = "0.4.3" }
+tokio = { workspace = true }

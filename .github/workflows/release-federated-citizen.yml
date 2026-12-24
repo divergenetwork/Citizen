@@ -1,0 +1,27 @@
+# Releases the Federated Citizen agent's image, `federated-citizen`, to registry.diverge.network,
+# by hand: Actions, this workflow, Run workflow.
+#
+# Its version is the `version` of `Federated-Citizen/Cargo.toml`. It is tagged
+# with that and with `latest`. What it does is `release-image.yml`.
+
+name: release federated-citizen
+
+on:
+  workflow_dispatch:
+
+# One release of this image at a time, and none cut short.
+concurrency:
+  group: release-federated-citizen
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write   # GitHub signs the run the token it publishes by
+
+jobs:
+  release:
+    uses: ./.github/workflows/release-image.yml
+    with:
+      image: federated-citizen
+      folder: Federated-Citizen
+      namespace: diverge

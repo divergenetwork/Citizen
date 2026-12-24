@@ -26,6 +26,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY External-Citizen External-Citizen
 COPY External-Citizen-Gateway External-Citizen-Gateway
+COPY Federated-Citizen Federated-Citizen
 COPY Federated-Citizen-Gateway Federated-Citizen-Gateway
 
 RUN cargo build --release --locked -p external-citizen-gateway
