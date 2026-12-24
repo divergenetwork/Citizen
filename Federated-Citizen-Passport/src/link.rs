@@ -17,8 +17,9 @@
 //!    take ends the session: nothing is ever skipped.
 //! 3. **The agent's log is the only word on its runs** ([`runs`]). It is
 //!    read from the last time a run began or ended, then followed: the
-//!    citizen is told how the agent's runs stand, then each begin and end,
-//!    in the log's order.
+//!    citizen is told how the agent's runs stand, then the messages read
+//!    before it was followed, then each begin, end and message, in the
+//!    log's order.
 //! 4. **A chat delivery** is each of its messages, sent to the agent
 //!    between `<Citizen-{id}>` and `</Citizen-{id}>`, `{id}` the
 //!    civilization's, each watched only to learn the key the civilization
@@ -437,6 +438,9 @@ async fn linked() -> Result<(), String> {
         handed(&session, &data);
     }
     let mut state = runs::State::default();
+    // Rule 3: the messages the log showed before it was read live, told
+    // once how the agent's runs stand is.
+    let mut early: Vec<(String, bool)> = Vec::new();
     loop {
         tokio::select! {
             stopped = &mut stopped => return Err(stopped.unwrap_or_else(|error| error.to_string())),
@@ -462,16 +466,15 @@ async fn linked() -> Result<(), String> {
                         let Some(entry) = runs::item(&entry) else { continue };
                         let live = reading.borrow().live;
                         for told in runs::step(&mut state, entry) {
-                            if !live {
-                                continue;
-                            }
                             match told {
-                                Told::Begin => session.report(Some(Report::Run(true))),
-                                Told::End => session.report(Some(Report::Run(false))),
-                                Told::Message { key, began } => {
+                                Told::Begin if live => session.report(Some(Report::Run(true))),
+                                Told::End if live => session.report(Some(Report::Run(false))),
+                                Told::Begin | Told::End => {}
+                                Told::Message { key, began } if live => {
                                     let report = session.pending.lock().await.logged(key, began);
                                     session.report(report);
                                 }
+                                Told::Message { key, began } => early.push((key, began)),
                             }
                         }
                         // Rule 6: read this far, once what it tells is queued.
@@ -482,6 +485,11 @@ async fn linked() -> Result<(), String> {
                     // Rule 3: where the agent's runs stand, then followed.
                     logs::server::response::Frame::Watch => {
                         session.report(Some(Report::Run(state.running)));
+                        let mut pending = session.pending.lock().await;
+                        for (key, began) in early.drain(..) {
+                            session.report(pending.logged(key, began));
+                        }
+                        drop(pending);
                         reading.send_modify(|read| read.live = true);
                     }
                     logs::server::response::Frame::Forbidden => return Err("the passport may not read its agent's log".to_string()),
