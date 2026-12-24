@@ -5,34 +5,41 @@
 //! 1. `POST /api/watch`: everything the agent is told, as server-sent
 //!    events, each one item as JSON, how the link stands first
 //!    ([`watch`](crate::watch)).
-//! 2. `POST /api/deliver`, `{"messages":[{"key":…,"content":[…]}]}`, and
-//!    `POST /api/decide`, a structured decision: answered at once, `{"id":…}`
-//!    while the passport is connected, `502` `not_connected` while it is
-//!    not. What became of it comes on the watch, as an `outcome` of its id
-//!    ([`link`](crate::link)). A chat of no messages, or a message with no
-//!    content, is `400`.
+//! 2. `POST /api/deliver`, `{"watch":…,"messages":[{"key":…,"content":[…]}]}`,
+//!    and `POST /api/decide`, `{"watch":…,"decision":{…}}`: answered at
+//!    once, `{"id":…}` while the passport is connected, `502`
+//!    `not_connected` while it is not, `409` `stale_watch` where `watch` is
+//!    not the open watch's number. What became of it comes on the watch, as
+//!    an `outcome` of its id ([`link`](crate::link)). A chat of no messages,
+//!    or a message with no content, is `400`.
+//! 3. `POST /api/emitted`, `{"watch":…,"id":…,"emitted":…}`: the agent's
+//!    acknowledgement of an emission; `409` `stale_watch` as above.
 //!
 //! For the passport, which comes as an account, any other caller `403`:
 //!
-//! 3. `POST /api/passport/messages`: the link, a stream of deliveries as
+//! 4. `POST /api/passport/messages`: the link, a stream of deliveries as
 //!    server-sent events, its number first. While it is open, the
 //!    passport is connected.
-//! 4. `POST /api/passport/outcome`, `{"link":…,"id":…,"outcome":"delivered" |
+//! 5. `POST /api/passport/outcome`, `{"link":…,"id":…,"outcome":"delivered" |
 //!    "joined" | "not_delivered"}`; `POST /api/passport/decided`,
 //!    `{"link":…,"key":…,"decisions":{…} | null}`; and `POST
 //!    /api/passport/run`, `{"link":…,"running":…}`: what the passport
 //!    reports. A report by a link not open, of a delivery or a decision
 //!    not waited for, changes nothing.
-//! 5. `POST /api/passport/notifications`: the stream of the agent's MCP
+//! 6. `POST /api/passport/notifications`: the stream of the agent's MCP
 //!    notifications, as server-sent events, each one notification as MCP
 //!    writes it; it ends when the scope does ([`scope`](crate::scope)).
-//! 6. `POST /api/passport/tools/list`, `/tools/call`, `/resources/list`,
+//! 7. `POST /api/passport/tools/list`, `/tools/call`, `/resources/list`,
 //!    `/resources/read`: the agent's own MCP, answered `{"result":…}` or
-//!    `{"error":…}` as MCP writes either. A call and a read are told to
-//!    the agent, as a tool call and its result.
-//! 7. `POST /api/passport/send`, one of `text`, `image`, `audio`,
-//!    `reasoning`, `refusal`, written as an [`Item`]: told to the agent.
-//! 8. `POST /api/passport/whoami`: the agent's name, template, index and
+//!    `{"error":…}` as MCP writes either. Nothing of them is told to the
+//!    agent here: the passport emits the call and its result itself.
+//! 8. `POST /api/passport/emit`, `{"link":…,"item":{…}}`, the item one of
+//!    `tool_call`, `tool_result`, `text`, `image`, `audio`, `reasoning`,
+//!    `refusal`, written as a [`Content`]: handed to the agent, and
+//!    answered once it acknowledges it: `{}` where it was emitted, `502`
+//!    `not_emitted` where it was not, `502` `not_connected` where the link
+//!    is not the open one, `409` `busy` while another is outstanding.
+//! 9. `POST /api/passport/whoami`: the agent's name, template, index and
 //!    a link to its log.
 
 use std::convert::Infallible;
@@ -46,12 +53,12 @@ use diverge_sdk::container_proxy::inside::agent::run::request::Message;
 use diverge_sdk::shared::containers::structured_decisions::Decision;
 use futures_util::Stream;
 use rmcp::ErrorData;
-use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, EmbeddedResource};
+use rmcp::model::CallToolRequestParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::link::{Delivery, Link, Outcome};
-use crate::watch::{Item, Watch};
+use crate::link::{Delivery, Link, NotEmitted, Outcome, Stale};
+use crate::watch::{Content, Watch};
 use crate::{caller, civilization, register, scope};
 
 /// The passport's link.
@@ -90,7 +97,7 @@ struct Watching(u64);
 impl Drop for Watching {
     fn drop(&mut self) {
         let number = self.0;
-        tokio::spawn(async move { WATCH.end(number).await });
+        tokio::spawn(async move { LINK.unwatch(number, &WATCH).await });
     }
 }
 
@@ -113,15 +120,30 @@ pub async fn watch(headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<E
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delivered {
+    watch: u64,
     messages: Vec<Message>,
 }
 
-/// Rule 2: a delivery made, its id; or refused at once.
-async fn delivered(make: impl FnOnce(u64) -> Delivery) -> Result<Json<Value>, Refusal> {
-    match LINK.deliver(make).await {
-        Ok(id) => Ok(Json(json!({ "id": id }))),
-        Err(_) => Err(refused(StatusCode::BAD_GATEWAY, "not_connected", "the citizen's passport is not connected")),
+/// What `POST /api/decide` takes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decide {
+    watch: u64,
+    decision: Decision,
+}
+
+/// Rule 2: a request by a watch no longer open.
+fn stale(why: Stale) -> Refusal {
+    match why {
+        Stale::NotConnected => refused(StatusCode::BAD_GATEWAY, "not_connected", "the citizen's passport is not connected"),
+        Stale::Watch => refused(StatusCode::CONFLICT, "stale_watch", "the watch this was asked by is no longer the open one"),
     }
+}
+
+/// Rule 2: a delivery made, its id; or refused at once.
+async fn delivered(by: u64, make: impl FnOnce(u64) -> Delivery) -> Result<Json<Value>, Refusal> {
+    let id = LINK.deliver(by, &WATCH, make).await.map_err(stale)?;
+    Ok(Json(json!({ "id": id })))
 }
 
 /// `POST /api/deliver`: rule 2.
@@ -130,13 +152,30 @@ pub async fn deliver(headers: HeaderMap, Json(body): Json<Delivered>) -> Result<
     if body.messages.is_empty() || body.messages.iter().any(|message| message.content.is_empty()) {
         return Err(refused(StatusCode::BAD_REQUEST, "content", "messages are needed, each with content"));
     }
-    delivered(|id| Delivery::Chat { id, messages: body.messages }).await
+    delivered(body.watch, |id| Delivery::Chat { id, messages: body.messages }).await
 }
 
 /// `POST /api/decide`: rule 2.
-pub async fn decide(headers: HeaderMap, Json(decision): Json<Decision>) -> Result<Json<Value>, Refusal> {
+pub async fn decide(headers: HeaderMap, Json(body): Json<Decide>) -> Result<Json<Value>, Refusal> {
     own_agent(&headers)?;
-    delivered(|id| Delivery::Decision { id, decision }).await
+    let decision = body.decision;
+    delivered(body.watch, |id| Delivery::Decision { id, decision }).await
+}
+
+/// What `POST /api/emitted` takes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Emitted {
+    watch: u64,
+    id: u64,
+    emitted: bool,
+}
+
+/// `POST /api/emitted`: rule 3.
+pub async fn emitted(headers: HeaderMap, Json(body): Json<Emitted>) -> Result<Json<Value>, Refusal> {
+    own_agent(&headers)?;
+    LINK.emitted(body.watch, body.id, body.emitted, &WATCH).await.map_err(stale)?;
+    Ok(Json(json!({})))
 }
 
 /// The open link, for as long as this lives.
@@ -246,22 +285,6 @@ fn answered<T: Serialize>(answer: Result<T, ErrorData>) -> Json<Value> {
     })
 }
 
-/// An id for one call or read, the gateway's own.
-fn numbered(what: &str) -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    format!("{what}{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-}
-
-/// A result, as MCP writes it, for the run.
-fn written(result: &CallToolResult) -> Value {
-    serde_json::to_value(result).unwrap_or(Value::Null)
-}
-
-/// An error, as a result, for the run.
-fn failed(error: &ErrorData) -> Value {
-    written(&CallToolResult::error(vec![ContentBlock::text(error.message.to_string())]))
-}
-
 /// `POST /api/passport/tools/list`: rule 6.
 pub async fn list_tools(headers: HeaderMap) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
@@ -271,12 +294,7 @@ pub async fn list_tools(headers: HeaderMap) -> Result<Json<Value>, Refusal> {
 /// `POST /api/passport/tools/call`: rule 6.
 pub async fn call_tool(headers: HeaderMap, Json(params): Json<CallToolRequestParams>) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
-    let call = numbered("call");
-    let arguments = params.arguments.clone().unwrap_or_default();
-    WATCH.emit(Item::ToolCall { call: call.clone(), name: params.name.to_string(), arguments: Value::Object(arguments) }).await;
-    let called = scope::call_tool(params).await;
-    WATCH.emit(Item::ToolResult { call, result: called.as_ref().map(written).unwrap_or_else(failed) }).await;
-    Ok(answered(called))
+    Ok(answered(scope::call_tool(params).await))
 }
 
 /// `POST /api/passport/resources/list`: rule 6.
@@ -295,28 +313,36 @@ pub struct Read {
 /// `POST /api/passport/resources/read`: rule 6.
 pub async fn read_resource(headers: HeaderMap, Json(body): Json<Read>) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
-    let call = numbered("read");
-    WATCH.emit(Item::ToolCall { call: call.clone(), name: "resources/read".to_string(), arguments: json!({ "uri": body.uri }) }).await;
-    let read = scope::read_resource(body.uri).await;
-    let result = match &read {
-        Ok(read) => written(&CallToolResult::success(read.contents.iter().cloned().map(|contents| ContentBlock::Resource(EmbeddedResource::new(contents))).collect())),
-        Err(error) => failed(error),
-    };
-    WATCH.emit(Item::ToolResult { call, result }).await;
-    Ok(answered(read))
+    Ok(answered(scope::read_resource(body.uri).await))
 }
 
-/// `POST /api/passport/send`: rule 7.
-pub async fn send(headers: HeaderMap, Json(item): Json<Item>) -> Result<Json<Value>, Refusal> {
+/// What `POST /api/passport/emit` takes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Emit {
+    link: u64,
+    item: Content,
+}
+
+/// `POST /api/passport/emit`: rule 8.
+pub async fn emit(headers: HeaderMap, Json(body): Json<Emit>) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
-    match &item {
-        Item::Text { .. } | Item::Reasoning { .. } | Item::Refusal { .. } => {}
-        Item::Image { data, mime_type } | Item::Audio { data, mime_type } if !data.is_empty() && !mime_type.is_empty() => {}
-        Item::Image { .. } | Item::Audio { .. } => return Err(refused(StatusCode::BAD_REQUEST, "send", "`data` and `mime_type` are both required, and neither is empty")),
-        _ => return Err(refused(StatusCode::BAD_REQUEST, "send", "only text, image, audio, reasoning and refusal are sent")),
+    if let Content::Image { data, mime_type } | Content::Audio { data, mime_type } = &body.item
+        && (data.is_empty() || mime_type.is_empty())
+    {
+        return Err(refused(StatusCode::BAD_REQUEST, "content", "`data` and `mime_type` are both required, and neither is empty"));
     }
-    WATCH.emit(item).await;
-    Ok(Json(json!({})))
+    let not_emitted = || refused(StatusCode::BAD_GATEWAY, "not_emitted", "the citizen's run did not emit it");
+    let answer = match LINK.emit(body.link, body.item, &WATCH).await {
+        Ok(answer) => answer,
+        Err(NotEmitted::NotConnected) => return Err(refused(StatusCode::BAD_GATEWAY, "not_connected", "the link is not the open one")),
+        Err(NotEmitted::Busy) => return Err(refused(StatusCode::CONFLICT, "busy", "another emission is outstanding")),
+        Err(NotEmitted::Unwatched) => return Err(not_emitted()),
+    };
+    match answer.await {
+        Ok(true) => Ok(Json(json!({}))),
+        _ => Err(not_emitted()),
+    }
 }
 
 /// `POST /api/passport/whoami`: rule 8.

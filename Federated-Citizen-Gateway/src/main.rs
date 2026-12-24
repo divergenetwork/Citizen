@@ -70,6 +70,7 @@ async fn serve() -> Result<(), String> {
         .route("/api/watch", post(api::watch))
         .route("/api/deliver", post(api::deliver))
         .route("/api/decide", post(api::decide))
+        .route("/api/emitted", post(api::emitted))
         .route("/api/passport/messages", post(api::messages))
         .route("/api/passport/outcome", post(api::outcome))
         .route("/api/passport/decided", post(api::decided))
@@ -79,7 +80,7 @@ async fn serve() -> Result<(), String> {
         .route("/api/passport/tools/call", post(api::call_tool))
         .route("/api/passport/resources/list", post(api::list_resources))
         .route("/api/passport/resources/read", post(api::read_resource))
-        .route("/api/passport/send", post(api::send))
+        .route("/api/passport/emit", post(api::emit))
         .route("/api/passport/whoami", post(api::whoami));
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], diverge_sdk::container_proxy::inside::port()));
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;
