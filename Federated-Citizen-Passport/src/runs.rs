@@ -3,14 +3,13 @@
 //!
 //! The rules:
 //!
-//! 1. **A run begins at `active`**, and is told at the next entry. An
-//!    `active` with no entry before its `inactive` is no run: the agent was
-//!    used, and did not run.
+//! 1. **A run begins at `active`**, and is told, and numbered, at the next
+//!    entry. An `active` with no entry before its `inactive` is no run: the
+//!    agent was used, and did not run.
 //! 2. **A run ends at `inactive`**, or at `undeployed`.
 //! 3. **Each message in a run is told once, by its key**, at its first
-//!    part: as having begun the run, where its part is the run's first
-//!    entry; as having joined it, where the run was begun already. Which
-//!    of them this passport delivered is known by their keys alone
+//!    part, with the number of the run it is in. Which of them this
+//!    passport delivered is known by their keys alone
 //!    ([`link`](crate::link)).
 //! 4. The log is read in its order, and what it tells is told in that
 //!    order ([`link`](crate::link)).
@@ -24,6 +23,8 @@ pub struct State {
     pending: bool,
     /// Whether a run is open.
     pub running: bool,
+    /// How many runs have begun: the number of the last (rule 1).
+    pub runs: u64,
     /// The key of the last message told (rule 3).
     told: Option<String>,
 }
@@ -35,9 +36,8 @@ pub enum Told {
     Begin,
     /// Rule 2.
     End,
-    /// Rule 3: the message of the key entered the run, beginning it or
-    /// not.
-    Message { key: String, began: bool },
+    /// Rule 3: the message of the key is in the run of the number.
+    Message { key: String, run: u64 },
 }
 
 /// One entry of the log, as its item: the object beside its kind.
@@ -68,17 +68,18 @@ pub fn step(state: &mut State, entry: &Value) -> Vec<Told> {
         _ if state.pending => {
             state.pending = false;
             state.running = true;
+            state.runs += 1;
             let mut told = vec![Told::Begin];
             if let Some(key) = key {
                 state.told = Some(key.clone());
-                told.push(Told::Message { key, began: true });
+                told.push(Told::Message { key, run: state.runs });
             }
             told
         }
         _ if state.running => match key {
             Some(key) if state.told.as_ref() != Some(&key) => {
                 state.told = Some(key.clone());
-                vec![Told::Message { key, began: false }]
+                vec![Told::Message { key, run: state.runs }]
             }
             _ => Vec::new(),
         },
@@ -104,7 +105,7 @@ mod tests {
     #[test]
     fn a_message_that_begins_a_run_is_told_after_it() {
         let (state, told) = walk(&[json!({ "type": "active" }), ours("k1"), ours("k1"), json!({ "type": "assistant_text_content" })]);
-        assert_eq!(told, vec![Told::Begin, Told::Message { key: "k1".into(), began: true }]);
+        assert_eq!(told, vec![Told::Begin, Told::Message { key: "k1".into(), run: 1 }]);
         assert!(state.running);
     }
 
@@ -113,7 +114,7 @@ mod tests {
         let (_, told) = walk(&[json!({ "type": "active" }), ours("c"), json!({ "type": "assistant_text_content", "key": "not a message" }), ours("k2"), ours("k2"), ours("k3"), json!({ "type": "inactive" })]);
         assert_eq!(
             told,
-            vec![Told::Begin, Told::Message { key: "c".into(), began: true }, Told::Message { key: "k2".into(), began: false }, Told::Message { key: "k3".into(), began: false }, Told::End]
+            vec![Told::Begin, Told::Message { key: "c".into(), run: 1 }, Told::Message { key: "k2".into(), run: 1 }, Told::Message { key: "k3".into(), run: 1 }, Told::End]
         );
     }
 

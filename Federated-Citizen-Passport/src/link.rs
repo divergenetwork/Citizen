@@ -12,9 +12,12 @@
 //!    ([`connected`]); its failing never fails the agent.
 //! 2. **Each link has its number**, which the gateway says first on the
 //!    deliveries. Everything the session tells the gateway carries it, and
-//!    goes as one step of its queue, one at a time, each answered before
-//!    the next, in the order it was observed. A step the gateway does not
-//!    take ends the session: nothing is ever skipped.
+//!    goes as one step of its queue, one at a time, each taken before the
+//!    next, in the order it was observed. An emission is taken when the
+//!    gateway has handed it on; its answer is waited for apart, and only
+//!    the next emission waits for it, so no report is ever held behind
+//!    one. A step the gateway does not take, or an answer not had, ends
+//!    the session: nothing is ever skipped.
 //! 3. **The agent's log is the only word on its runs** ([`runs`]). It is
 //!    read from the last time a run began or ended, then followed: the
 //!    citizen is told how the agent's runs stand, then the messages read
@@ -23,9 +26,11 @@
 //! 4. **A chat delivery** is each of its messages, sent to the agent
 //!    between `<Citizen-{id}>` and `</Citizen-{id}>`, `{id}` the
 //!    civilization's, each watched only to learn the key the civilization
-//!    gave it. It is `delivered` once the log shows each in a run, the
-//!    first having begun the run; `joined` where the first entered a run
-//!    begun already; `not_delivered` at the first that could not be sent.
+//!    gave it. Once the log shows each in a run, it is `delivered` where
+//!    the run of the last is still going, `finished` where it has ended;
+//!    `not_delivered` at the first that could not be sent. Which it is is
+//!    worked out, and told, under the same lock the log is read under, so
+//!    it is told between that run's beginning and its end.
 //! 5. **A structured decision** is `not_delivered` where the passport's
 //!    `structured_decisions` is `false`. Otherwise it is sent as it came,
 //!    watched: `delivered` once the agent has it, then the agent's answer,
@@ -182,8 +187,8 @@ struct Chat {
     needed: usize,
     /// How many the log has shown.
     shown: usize,
-    /// Whether the first shown began the run.
-    began: Option<bool>,
+    /// The number of the latest run one was shown in.
+    run: u64,
 }
 
 /// The chat deliveries a session waits to see in the log (rule 4).
@@ -193,49 +198,57 @@ pub struct Pending {
     chats: HashMap<u64, Chat>,
     /// The delivery each learned key is of.
     keys: HashMap<String, u64>,
-    /// Keys the log showed before their delivery learned them, and whether
-    /// each began the run, oldest first.
-    seen: VecDeque<(String, bool)>,
+    /// Keys the log showed before their delivery learned them, and the
+    /// run each is in, oldest first.
+    seen: VecDeque<(String, u64)>,
+    /// The number of the run going now, as far as the log is read.
+    current: Option<u64>,
 }
 
 impl Pending {
     /// A chat delivery of `needed` messages, waited for.
     pub fn expect(&mut self, id: u64, needed: usize) {
-        self.chats.insert(id, Chat { needed, shown: 0, began: None });
+        self.chats.insert(id, Chat { needed, shown: 0, run: 0 });
     }
 
     /// One message of the delivery shown in the log; its outcome, once
     /// every one is.
-    fn shown(&mut self, id: u64, began: bool) -> Option<Report> {
+    fn shown(&mut self, id: u64, run: u64) -> Option<Report> {
         let chat = self.chats.get_mut(&id)?;
         chat.shown += 1;
-        let first = *chat.began.get_or_insert(began);
+        chat.run = chat.run.max(run);
         if chat.shown < chat.needed {
             return None;
         }
+        let run = chat.run;
         self.chats.remove(&id);
-        Some(Report::Outcome { id, outcome: if first { "delivered" } else { "joined" } })
+        Some(Report::Outcome { id, outcome: if self.current == Some(run) { "delivered" } else { "finished" } })
+    }
+
+    /// The run going now, as far as the log is read.
+    pub fn going(&mut self, current: Option<u64>) {
+        self.current = current;
     }
 
     /// The key of one of the delivery's messages, learned.
     pub fn learned(&mut self, id: u64, key: String) -> Option<Report> {
         if let Some(at) = self.seen.iter().position(|(seen, _)| *seen == key) {
-            let (_, began) = self.seen.remove(at)?;
-            return self.shown(id, began);
+            let (_, run) = self.seen.remove(at)?;
+            return self.shown(id, run);
         }
         self.keys.insert(key, id);
         None
     }
 
     /// The log shows the message of the key.
-    pub fn logged(&mut self, key: String, began: bool) -> Option<Report> {
+    pub fn logged(&mut self, key: String, run: u64) -> Option<Report> {
         if let Some(id) = self.keys.remove(&key) {
-            return self.shown(id, began);
+            return self.shown(id, run);
         }
         if self.seen.len() >= SEEN {
             self.seen.pop_front();
         }
-        self.seen.push_back((key, began));
+        self.seen.push_back((key, run));
         None
     }
 
@@ -314,37 +327,91 @@ fn refused_as(refused: &remote::Refused, kind: &str) -> bool {
 }
 
 /// Rule 2: the session's queue, its steps taken one at a time, in order,
-/// until one is not taken; then why.
-async fn queue(connection: (u64, reference::Tool), mut steps: mpsc::UnboundedReceiver<Step>) -> String {
-    let (link, gateway) = connection;
-    while let Some(step) = steps.recv().await {
+/// each sent by `send`, until one is not taken or an emission's answer is
+/// not had; then why.
+async fn queue<S, F>(link: u64, send: S, mut steps: mpsc::UnboundedReceiver<Step>) -> String
+where
+    S: Fn(&'static str, Value) -> F + Clone + Send + 'static,
+    F: Future<Output = Result<Value, remote::Refused>> + Send + 'static,
+{
+    // The emission whose answer is waited for: `Err` where it was not had.
+    let mut emitting: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
+    loop {
+        let step = tokio::select! {
+            waited = async { emitting.as_mut().expect("waited for only while there is one").await }, if emitting.is_some() => {
+                emitting = None;
+                match waited {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(why)) => return why,
+                    Err(error) => return error.to_string(),
+                }
+            }
+            step = steps.recv() => step,
+        };
+        let Some(step) = step else { return "the session's queue ended".to_string() };
         match step {
             Step::Report(report) => {
                 let (path, body) = report.written(link);
-                if let Err(why) = remote::ask(&gateway, path, &body).await {
+                if let Err(why) = send(path, body).await {
                     return format!("a report was not taken: {why}");
                 }
             }
-            Step::Emit(item, answer) => match remote::ask(&gateway, "/api/passport/emit", &json!({ "link": link, "item": item })).await {
-                Ok(_) => {
-                    let _ = answer.send(Ok(()));
+            Step::Emit(item, answer) => {
+                // One emission at a time: the one before is answered first.
+                if let Some(before) = emitting.take() {
+                    match before.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(why)) => {
+                            let _ = answer.send(Err(LOST.to_string()));
+                            return why;
+                        }
+                        Err(error) => {
+                            let _ = answer.send(Err(LOST.to_string()));
+                            return error.to_string();
+                        }
+                    }
                 }
-                // The citizen's run did not emit it: the link is as it was.
-                Err(why) if refused_as(&why, "not_emitted") => {
-                    let _ = answer.send(Err(NOT_EMITTED.to_string()));
-                }
-                // Refused as malformed: the link is as it was.
-                Err(why) if refused_as(&why, "content") => {
-                    let _ = answer.send(Err(why.to_string()));
-                }
-                Err(why) => {
+                let id = match send("/api/passport/emit", json!({ "link": link, "item": item })).await {
+                    Ok(handed) => handed.get("id").and_then(Value::as_u64),
+                    // No watch took it: the link is as it was.
+                    Err(why) if refused_as(&why, "not_emitted") => {
+                        let _ = answer.send(Err(NOT_EMITTED.to_string()));
+                        continue;
+                    }
+                    // Refused as malformed: the link is as it was.
+                    Err(why) if refused_as(&why, "content") => {
+                        let _ = answer.send(Err(why.to_string()));
+                        continue;
+                    }
+                    Err(why) => {
+                        let _ = answer.send(Err(LOST.to_string()));
+                        return format!("an emission was not taken: {why}");
+                    }
+                };
+                let Some(id) = id else {
                     let _ = answer.send(Err(LOST.to_string()));
-                    return format!("an emission was not taken: {why}");
-                }
-            },
+                    return "an emission was taken with no id".to_string();
+                };
+                let send = send.clone();
+                emitting = Some(tokio::spawn(async move {
+                    match send("/api/passport/emission", json!({ "link": link, "id": id })).await {
+                        Ok(_) => {
+                            let _ = answer.send(Ok(()));
+                            Ok(())
+                        }
+                        Err(why) if refused_as(&why, "not_emitted") => {
+                            let _ = answer.send(Err(NOT_EMITTED.to_string()));
+                            Ok(())
+                        }
+                        Err(why) => {
+                            let _ = answer.send(Err(LOST.to_string()));
+                            Err(format!("an emission's answer was not had: {why}"))
+                        }
+                    }
+                }));
+            }
         }
     }
-    "the session's queue ended".to_string()
 }
 
 /// Rules 3 and 6: the index of the agent's last log entry, of the kinds
@@ -428,7 +495,12 @@ async fn linked() -> Result<(), String> {
     };
     // Connected (rule 1).
     let (steps, queued) = mpsc::unbounded_channel();
-    let mut stopped = tokio::spawn(queue((link, gateway.clone()), queued));
+    let to = gateway.clone();
+    let send = move |path: &'static str, body: Value| {
+        let to = to.clone();
+        async move { remote::ask(&to, path, &body).await }
+    };
+    let mut stopped = tokio::spawn(queue(link, send, queued));
     let (reading, read) = watch::channel(Read::default());
     let session = Session { steps: steps.clone(), pending: Arc::new(Mutex::new(Pending::default())) };
     CONNECTED.send_replace(Some(Connection { link, gateway: gateway.clone(), steps, read }));
@@ -440,7 +512,7 @@ async fn linked() -> Result<(), String> {
     let mut state = runs::State::default();
     // Rule 3: the messages the log showed before it was read live, told
     // once how the agent's runs stand is.
-    let mut early: Vec<(String, bool)> = Vec::new();
+    let mut early: Vec<(String, u64)> = Vec::new();
     loop {
         tokio::select! {
             stopped = &mut stopped => return Err(stopped.unwrap_or_else(|error| error.to_string())),
@@ -465,18 +537,21 @@ async fn linked() -> Result<(), String> {
                         let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
                         let Some(entry) = runs::item(&entry) else { continue };
                         let live = reading.borrow().live;
-                        for told in runs::step(&mut state, entry) {
+                        // Rule 4: read, and told, under the lock outcomes are
+                        // worked out under.
+                        let mut pending = session.pending.lock().await;
+                        let told = runs::step(&mut state, entry);
+                        pending.going(state.running.then_some(state.runs));
+                        for told in told {
                             match told {
                                 Told::Begin if live => session.report(Some(Report::Run(true))),
                                 Told::End if live => session.report(Some(Report::Run(false))),
                                 Told::Begin | Told::End => {}
-                                Told::Message { key, began } if live => {
-                                    let report = session.pending.lock().await.logged(key, began);
-                                    session.report(report);
-                                }
-                                Told::Message { key, began } => early.push((key, began)),
+                                Told::Message { key, run } if live => session.report(pending.logged(key, run)),
+                                Told::Message { key, run } => early.push((key, run)),
                             }
                         }
+                        drop(pending);
                         // Rule 6: read this far, once what it tells is queued.
                         if let Some(index) = index(entry) {
                             reading.send_modify(|read| read.index = Some(read.index.map_or(index, |last| last.max(index))));
@@ -486,8 +561,8 @@ async fn linked() -> Result<(), String> {
                     logs::server::response::Frame::Watch => {
                         session.report(Some(Report::Run(state.running)));
                         let mut pending = session.pending.lock().await;
-                        for (key, began) in early.drain(..) {
-                            session.report(pending.logged(key, began));
+                        for (key, run) in early.drain(..) {
+                            session.report(pending.logged(key, run));
                         }
                         drop(pending);
                         reading.send_modify(|read| read.live = true);
@@ -635,8 +710,10 @@ async fn chat(session: &Session, id: u64, messages: Vec<Message>) {
             session.report(report);
             return;
         };
-        let report = session.pending.lock().await.learned(id, key);
-        session.report(report);
+        // Told under the lock it was worked out under (rule 4).
+        let mut pending = session.pending.lock().await;
+        session.report(pending.learned(id, key));
+        drop(pending);
         tokio::spawn(async move {
             let _keep = keep;
             while frames.next().await.is_some() {}
@@ -715,15 +792,36 @@ mod tests {
     #[test]
     fn a_delivery_is_whole_once_the_log_shows_every_message() {
         let mut pending = Pending::default();
+        pending.going(Some(1));
         pending.expect(1, 2);
         assert_eq!(pending.learned(1, "a".into()), None);
-        assert_eq!(pending.logged("a".into(), true), None, "one of two");
+        assert_eq!(pending.logged("a".into(), 1), None, "one of two");
         // The second is in the log before its key is learned.
-        assert_eq!(pending.logged("b".into(), false), None);
-        assert_eq!(pending.learned(1, "b".into()), Some(Report::Outcome { id: 1, outcome: "delivered" }), "the first began the run");
+        assert_eq!(pending.logged("b".into(), 1), None);
+        assert_eq!(pending.learned(1, "b".into()), Some(Report::Outcome { id: 1, outcome: "delivered" }), "its run is going");
+    }
+
+    #[test]
+    fn a_delivery_whose_run_has_ended_is_finished() {
+        let mut pending = Pending::default();
+        pending.going(Some(1));
         pending.expect(2, 1);
-        pending.learned(2, "c".into());
-        assert_eq!(pending.logged("c".into(), false), Some(Report::Outcome { id: 2, outcome: "joined" }));
+        assert_eq!(pending.logged("c".into(), 1), None);
+        // Its run ends, and another begins, before its key is learned.
+        pending.going(None);
+        pending.going(Some(2));
+        assert_eq!(pending.learned(2, "c".into()), Some(Report::Outcome { id: 2, outcome: "finished" }), "not the run going now");
+    }
+
+    #[test]
+    fn a_delivery_over_two_runs_is_of_the_last() {
+        let mut pending = Pending::default();
+        pending.going(Some(4));
+        pending.expect(3, 2);
+        pending.learned(3, "e".into());
+        pending.learned(3, "f".into());
+        pending.logged("e".into(), 3);
+        assert_eq!(pending.logged("f".into(), 4), Some(Report::Outcome { id: 3, outcome: "delivered" }));
     }
 
     #[test]
@@ -733,7 +831,7 @@ mod tests {
         pending.learned(3, "d".into());
         assert_eq!(pending.failed(3), Some(Report::Outcome { id: 3, outcome: "not_delivered" }));
         assert_eq!(pending.failed(3), None);
-        assert_eq!(pending.logged("d".into(), true), None, "a key of a failed delivery is nobody's");
+        assert_eq!(pending.logged("d".into(), 1), None, "a key of a failed delivery is nobody's");
     }
 
     #[test]
@@ -758,18 +856,61 @@ mod tests {
         assert_eq!(serde_json::to_value(&request).unwrap()["include"], boundaries());
     }
 
+    /// A gateway that answers each request at once, but an emission's
+    /// answer only once `release` lets it; what it is sent, in order.
+    fn gateway(release: Arc<tokio::sync::Notify>, sent: Arc<Mutex<Vec<String>>>) -> impl Fn(&'static str, Value) -> std::pin::Pin<Box<dyn Future<Output = Result<Value, remote::Refused>> + Send>> + Clone + Send + 'static {
+        move |path, body| {
+            let (release, sent) = (release.clone(), sent.clone());
+            Box::pin(async move {
+                sent.lock().await.push(path.to_string());
+                match path {
+                    "/api/passport/emit" => Ok(json!({ "id": 1 })),
+                    "/api/passport/emission" => {
+                        release.notified().await;
+                        Ok(json!({}))
+                    }
+                    "/api/passport/decided" => Err(remote::Refused::Unreached(body.to_string())),
+                    _ => Ok(json!({})),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_report_waits_behind_an_emission_and_emissions_go_one_at_a_time() {
+        let (release, sent) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
+        let (steps, queued) = mpsc::unbounded_channel();
+        tokio::spawn(queue(1, gateway(release.clone(), sent.clone()), queued));
+        let (first, first_answered) = oneshot::channel();
+        let (second, second_answered) = oneshot::channel();
+        steps.send(Step::Emit(json!({ "type": "text", "text": "one" }), first)).unwrap();
+        steps.send(Step::Report(Report::Outcome { id: 1, outcome: "delivered" })).unwrap();
+        steps.send(Step::Emit(json!({ "type": "text", "text": "two" }), second)).unwrap();
+        tokio::task::yield_now().await;
+        while sent.lock().await.len() < 3 {
+            tokio::task::yield_now().await;
+        }
+        let mut so_far = sent.lock().await.clone();
+        so_far.sort();
+        // The emission's answer is waited for alongside: the two after it go
+        // in either order.
+        assert_eq!(so_far, ["/api/passport/emission", "/api/passport/emit", "/api/passport/outcome"], "the report went while the emission waited, and the next emission did not");
+        release.notify_one();
+        assert_eq!(first_answered.await, Ok(Ok(())));
+        release.notify_one();
+        assert_eq!(second_answered.await, Ok(Ok(())));
+        assert_eq!(sent.lock().await[3..], ["/api/passport/emit", "/api/passport/emission"]);
+    }
+
     #[tokio::test]
     async fn a_session_ends_at_the_first_step_not_taken() {
-        let gateway = reference::Tool { template: "g".into(), owner: reference::Owner::Template };
+        let (release, sent) = (Arc::new(tokio::sync::Notify::new()), Arc::new(Mutex::new(Vec::new())));
         let (steps, queued) = mpsc::unbounded_channel();
-        let (answer, answered) = oneshot::channel();
-        steps.send(Step::Emit(json!({ "type": "text", "text": "x" }), answer)).unwrap();
+        steps.send(Step::Report(Report::Decided { key: "k".into(), decisions: None })).unwrap();
         steps.send(Step::Report(Report::Run(false))).unwrap();
-        // No civilization here: the first step is not taken, and the one
-        // after it never is.
-        let why = queue((1, gateway), queued).await;
-        assert!(why.starts_with("an emission was not taken"), "{why}");
-        assert_eq!(answered.await, Ok(Err(LOST.to_string())));
+        let why = queue(1, gateway(release, sent.clone()), queued).await;
+        assert!(why.starts_with("a report was not taken"), "{why}");
+        assert_eq!(sent.lock().await.len(), 1, "nothing after it is sent");
     }
 
     #[tokio::test]
