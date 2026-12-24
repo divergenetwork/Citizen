@@ -8,8 +8,8 @@ Nothing is built or signed on your own machine. You need write access to this re
 
 | image | its `version` | workflow |
 |---|---|---|
-| [`registry.diverge.network/diverge/citizen-gateway`](https://diverge.network/registry/diverge/citizen-gateway) | `Citizen-Gateway/Cargo.toml` | **release citizen-gateway** (`.github/workflows/release-citizen-gateway.yml`) |
-| [`registry.diverge.network/diverge/citizen`](https://diverge.network/registry/diverge/citizen) | `Citizen/Cargo.toml` | **release citizen** (`.github/workflows/release-citizen.yml`) |
+| [`registry.diverge.network/diverge/external-citizen-gateway`](https://diverge.network/registry/diverge/external-citizen-gateway) | `External-Citizen-Gateway/Cargo.toml` | **release external-citizen-gateway** (`.github/workflows/release-external-citizen-gateway.yml`) |
+| [`registry.diverge.network/diverge/external-citizen`](https://diverge.network/registry/diverge/external-citizen) | `External-Citizen/Cargo.toml` | **release external-citizen** (`.github/workflows/release-external-citizen.yml`) |
 
 Some images name another by its digest, so they are released in order: see [Pinned digests](#pinned-digests).
 
@@ -26,14 +26,14 @@ Some images name another by its digest, so they are released in order: see [Pinn
 On GitHub: **Actions**, the image's workflow, **Run workflow**, on `main`. Or, with the GitHub CLI:
 
 ```bash
-gh workflow run release-citizen-gateway.yml --ref main
-gh workflow run release-citizen.yml --ref main
+gh workflow run release-external-citizen-gateway.yml --ref main
+gh workflow run release-external-citizen.yml --ref main
 ```
 
 A release is of the commit it is run on: push first. When it finishes, the registry has the image under its version:
 
 ```bash
-curl -sS https://registry.diverge.network/namespaces/diverge/repositories/citizen-gateway/tags/<version>
+curl -sS https://registry.diverge.network/namespaces/diverge/repositories/external-citizen-gateway/tags/<version>
 # {"name":"<version>","digest":"sha256:…","diverge_version":"…","github_source":{"repository":"…","commit":"…"},…}
 ```
 
@@ -50,13 +50,13 @@ An image that names another by its digest is released after it, from a commit th
 
 A first image that is not released again keeps its digest, and nothing is written for it.
 
-### `citizen-gateway`, then `citizen`
+### `external-citizen-gateway`, then `external-citizen`
 
-The agent `citizen` declares its gateway by the gateway's digest.
+The agent `external-citizen` declares its gateway by the gateway's digest.
 
 Its digest is written in:
 
-- `GATEWAY_DIGEST`, in `Citizen/src/register.rs`
+- `GATEWAY_DIGEST`, in `External-Citizen/src/register.rs`
 
 ## When a release fails
 

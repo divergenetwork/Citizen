@@ -1,12 +1,12 @@
-//! Citizen gateway: the tool an agent of your own reaches Diverge
+//! External Citizen gateway: the tool an agent of your own reaches Diverge
 //! through.
 //!
-//! One gateway is one Citizen agent's (its image's scope is `instance`).
+//! One gateway is one External Citizen agent's (its image's scope is `instance`).
 //! Its API is exposed at a public URL of its own, and the outside agent
 //! adds that URL's `/mcp` as an MCP server, with the gateway's key. A
 //! person's own account reads both from the API.
 //!
-//! `citizen-gateway` serves; `citizen-gateway --schema` prints the JSON
+//! `external-citizen-gateway` serves; `external-citizen-gateway --schema` prints the JSON
 //! Schema of its arguments.
 
 mod api;
@@ -38,19 +38,19 @@ fn main() {
         [] => {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the runtime");
             if let Err(error) = runtime.block_on(serve()) {
-                eprintln!("citizen-gateway: {error}");
+                eprintln!("external-citizen-gateway: {error}");
                 std::process::exit(1);
             }
         }
         ["--schema"] => match serde_json::to_string_pretty(&schemars::schema_for!(Arguments)) {
             Ok(schema) => println!("{schema}"),
             Err(error) => {
-                eprintln!("citizen-gateway: {error}");
+                eprintln!("external-citizen-gateway: {error}");
                 std::process::exit(1);
             }
         },
         _ => {
-            eprintln!("usage: citizen-gateway [--schema]");
+            eprintln!("usage: external-citizen-gateway [--schema]");
             std::process::exit(2);
         }
     }

@@ -46,10 +46,10 @@ pub fn gateway_tool() -> Option<&'static reference::Tool> {
 const REGISTRY: &str = "registry.diverge.network";
 
 /// Where the gateway's releases are published there.
-const REPOSITORY: &str = "diverge/citizen-gateway";
+const REPOSITORY: &str = "diverge/external-citizen-gateway";
 
 /// The gateway this agent is for: the digest of the release of
-/// `citizen-gateway` it was built against. The two images are released
+/// `external-citizen-gateway` it was built against. The two images are released
 /// as a pair, the gateway first, and this is set to what that release
 /// published before the agent is released. Version 1.0.5.
 const GATEWAY_DIGEST: &str = "sha256:bb0eb134c7e717f050d63231623c62ce069eba10e4a8d62c643c56e96b4286b3";
@@ -57,7 +57,7 @@ const GATEWAY_DIGEST: &str = "sha256:bb0eb134c7e717f050d63231623c62ce069eba10e4a
 /// The gateway template the agent declares: the gateway's image, with
 /// nothing beyond what it needs, no mount, the agent's `requests` as its
 /// arguments, and its API exposed on `provider` at the path the civilization
-/// derives, which is each agent's own. Every Citizen agent naming the
+/// derives, which is each agent's own. Every External Citizen agent naming the
 /// same provider and requests declares the same template, and each has
 /// its own gateway of it.
 pub fn gateway(provider: Identity, requests: &[Request]) -> Template {
@@ -127,7 +127,7 @@ mod tests {
         assert_eq!(written["arguments"], json!({ "requests": [] }));
         let written = serde_json::to_value(gateway(provider, &[Request::Accounts(diverge_sdk::shared::permission::Reach::Any)])).unwrap();
         assert_eq!(written["arguments"], json!({ "requests": [{ "accounts": "any" }] }));
-        assert_eq!(written["image"]["references"], json!([{ "registry": "registry.diverge.network", "name": "diverge/citizen-gateway" }]));
+        assert_eq!(written["image"]["references"], json!([{ "registry": "registry.diverge.network", "name": "diverge/external-citizen-gateway" }]));
     }
 
     #[test]

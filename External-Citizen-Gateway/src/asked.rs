@@ -152,7 +152,7 @@ async fn ready() -> Result<(String, String, String), String> {
 
 /// The agent's name, or its template and index where it has none.
 async fn name() -> String {
-    let Some(registered) = register::registered() else { return "a Citizen".to_string() };
+    let Some(registered) = register::registered() else { return "an External Citizen".to_string() };
     let fallback = format!("{}:{}", registered.agent.template, registered.agent.index);
     let Ok(handle) = civilization::handle().await else { return fallback };
     let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
@@ -177,7 +177,7 @@ async fn ask(text: &str) -> Result<(create::client::execute::ExecuteStream, dive
 /// What the request says: rule 3.
 pub fn text(name: &str, url: &str, key: &str) -> String {
     format!(
-        "The Citizen agent `{name}` is waiting for an agent of your own to connect to it. Give your agent (Claude Code, Codex, or any that speaks MCP) this:\n\n\
+        "The External Citizen agent `{name}` is waiting for an agent of your own to connect to it. Give your agent (Claude Code, Codex, or any that speaks MCP) this:\n\n\
          ```text\nConnect to this MCP server. It makes you the Diverge agent `{name}`.\nURL: {url}\nHeader: Authorization: Bearer {key}\n```\n\n\
          Whoever has this key acts as this agent in Diverge: keep it to yourself. Once an agent connects, this request is withdrawn, and it is not made again."
     )

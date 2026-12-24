@@ -5,25 +5,25 @@ use diverge_sdk::shared::permission::{Reach, accounts, agents, tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Where your own agent reaches this Citizen from, and whom it asks to
+/// Where your own agent reaches this External Citizen from, and whom it asks to
 /// connect one. Both are required, and any other is refused.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(example = example())]
 pub struct Arguments {
-    /// The provider the Citizen's MCP server is published on, at a
+    /// The provider the External Citizen's MCP server is published on, at a
     /// public URL of its own: the provider's identity, as `diverge run
     /// providers list` shows it. It must be connected and offer
     /// `expose`, or the agent does not start.
     pub provider: Identity,
-    /// Whom the Citizen may ask, once, to connect an agent of their own
+    /// Whom the External Citizen may ask, once, to connect an agent of their own
     /// to it: the request holds the MCP server's URL and its key, which
     /// let whoever has them act as this agent. A list of none asks
     /// nobody.
     pub requests: Vec<Request>,
 }
 
-/// Some of what a civilization has that the Citizen may make a request of:
+/// Some of what a civilization has that the External Citizen may make a request of:
 /// an object of one member, named for the kind, whose value is how far
 /// into the kind it reaches, as `{"accounts": "any"}` or `{"agents":
 /// {"any_tags": ["oncall"]}}`.

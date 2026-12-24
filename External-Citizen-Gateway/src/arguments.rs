@@ -1,12 +1,12 @@
 //! The gateway's arguments: whom it may ask to connect an agent of
-//! their own. A Citizen agent passes on its own `requests`.
+//! their own. An External Citizen agent passes on its own `requests`.
 
 use diverge_sdk::shared::permission::{Grant, Reach, accounts, agents, tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Whom the gateway may ask to connect an agent of their own. A Citizen
+/// Whom the gateway may ask to connect an agent of their own. An External Citizen
 /// agent gives it its own `requests`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

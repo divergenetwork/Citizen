@@ -1,17 +1,17 @@
-# Releases the Citizen gateway's image, `citizen-gateway`, to registry.diverge.network,
+# Releases the Citizen gateway's image, `external-citizen-gateway`, to registry.diverge.network,
 # by hand: Actions, this workflow, Run workflow.
 #
-# Its version is the `version` of `Citizen-Gateway/Cargo.toml`. It is tagged
+# Its version is the `version` of `External-Citizen-Gateway/Cargo.toml`. It is tagged
 # with that and with `latest`. What it does is `release-image.yml`.
 
-name: release citizen-gateway
+name: release external-citizen-gateway
 
 on:
   workflow_dispatch:
 
 # One release of this image at a time, and none cut short.
 concurrency:
-  group: release-citizen-gateway
+  group: release-external-citizen-gateway
   cancel-in-progress: false
 
 permissions:
@@ -22,6 +22,6 @@ jobs:
   release:
     uses: ./.github/workflows/release-image.yml
     with:
-      image: citizen-gateway
-      folder: Citizen-Gateway
+      image: external-citizen-gateway
+      folder: External-Citizen-Gateway
       namespace: diverge

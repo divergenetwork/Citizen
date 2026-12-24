@@ -1,7 +1,7 @@
-# The image `citizen`: the agent that stands inside Diverge for an
+# The image `external-citizen`: the agent that stands inside Diverge for an
 # agent of your own, running anywhere.
 [package]
-name = "citizen"
+name = "external-citizen"
 publish = false
 # The image's version: what a release tags it with. The two images are
 # released apart, so each has its own.
@@ -12,7 +12,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "citizen"
+name = "external-citizen"
 path = "src/main.rs"
 
 [dependencies]

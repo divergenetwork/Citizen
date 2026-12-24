@@ -1,4 +1,4 @@
-//! Citizen: the agent that stands inside Diverge for an agent of your
+//! External Citizen: the agent that stands inside Diverge for an agent of your
 //! own, running anywhere.
 //!
 //! The agent declares its gateway ([`register`]), one of its own, whose
@@ -9,7 +9,7 @@
 //! sends. The messages the agent is sent are handed to the gateway,
 //! where the outside agent opens them.
 //!
-//! `citizen` serves; `citizen --schema` prints the JSON Schema of its
+//! `external-citizen` serves; `external-citizen --schema` prints the JSON Schema of its
 //! arguments.
 
 mod arguments;
@@ -29,7 +29,7 @@ fn main() {
         (None, None) => {}
         (Some(argument), None) if argument == "--schema" => return schema(),
         _ => {
-            let _ = writeln!(std::io::stderr(), "usage: citizen [--schema]");
+            let _ = writeln!(std::io::stderr(), "usage: external-citizen [--schema]");
             std::process::exit(2);
         }
     }

@@ -342,40 +342,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "citizen"
-version = "1.0.5"
-dependencies = [
- "async-stream",
- "axum",
- "diverge-sdk",
- "futures-util",
- "hex",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
-]
-
-[[package]]
-name = "citizen-gateway"
-version = "1.0.5"
-dependencies = [
- "async-stream",
- "axum",
- "chrono",
- "diverge-sdk",
- "futures-util",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "sqlx",
- "tokio",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -729,6 +695,40 @@ checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
  "parking",
  "pin-project-lite",
+]
+
+[[package]]
+name = "external-citizen"
+version = "1.0.5"
+dependencies = [
+ "async-stream",
+ "axum",
+ "diverge-sdk",
+ "futures-util",
+ "hex",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "external-citizen-gateway"
+version = "1.0.5"
+dependencies = [
+ "async-stream",
+ "axum",
+ "chrono",
+ "diverge-sdk",
+ "futures-util",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

@@ -1,17 +1,17 @@
-# Releases the Citizen agent's image, `citizen`, to registry.diverge.network,
+# Releases the Citizen agent's image, `external-citizen`, to registry.diverge.network,
 # by hand: Actions, this workflow, Run workflow.
 #
-# Its version is the `version` of `Citizen/Cargo.toml`. It is tagged
+# Its version is the `version` of `External-Citizen/Cargo.toml`. It is tagged
 # with that and with `latest`. What it does is `release-image.yml`.
 
-name: release citizen
+name: release external-citizen
 
 on:
   workflow_dispatch:
 
 # One release of this image at a time, and none cut short.
 concurrency:
-  group: release-citizen
+  group: release-external-citizen
   cancel-in-progress: false
 
 permissions:
@@ -22,6 +22,6 @@ jobs:
   release:
     uses: ./.github/workflows/release-image.yml
     with:
-      image: citizen
-      folder: Citizen
+      image: external-citizen
+      folder: External-Citizen
       namespace: diverge

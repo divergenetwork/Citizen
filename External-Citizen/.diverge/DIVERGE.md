@@ -1,16 +1,20 @@
 ---
 {
-  "type": "tool",
-  "name": "citizen-gateway",
-  "description": "Where your own agent connects to its Citizen agent: an MCP server at a public URL, with a key of its own.",
+  "type": "agent",
+  "name": "external-citizen",
+  "description": "An agent driven by a program outside Diverge, such as Claude Code: it uses this agent's tools, reads its messages and answers as it.",
   "schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Arguments",
-    "description": "Whom the gateway may ask to connect an agent of their own. A Citizen\nagent gives it its own `requests`.",
+    "description": "Where your own agent reaches this External Citizen from, and whom it asks to\nconnect one. Both are required, and any other is refused.",
     "type": "object",
     "properties": {
+      "provider": {
+        "description": "The provider the External Citizen's MCP server is published on, at a\npublic URL of its own: the provider's identity, as `diverge run\nproviders list` shows it. It must be connected and offer\n`expose`, or the agent does not start.",
+        "$ref": "#/$defs/Peer"
+      },
       "requests": {
-        "description": "Whom the gateway may ask, once, to connect an agent of their own\nto it: the request holds the MCP server's URL and its key, which\nlet whoever has them act as this agent. A list of none asks\nnobody.",
+        "description": "Whom the External Citizen may ask, once, to connect an agent of their own\nto it: the request holds the MCP server's URL and its key, which\nlet whoever has them act as this agent. A list of none asks\nnobody.",
         "type": "array",
         "items": {
           "$ref": "#/$defs/Request"
@@ -19,10 +23,15 @@
     },
     "additionalProperties": false,
     "required": [
+      "provider",
       "requests"
     ],
     "examples": [
       {
+        "provider": {
+          "issuer": "https://identity.diverge.network",
+          "subject": "ronald.provider"
+        },
         "requests": [
           {
             "accounts": {
@@ -38,8 +47,26 @@
       }
     ],
     "$defs": {
+      "Peer": {
+        "description": "The identity the other end's token established: its issuer and its\nsubject, as its [`Authenticator`](super::Authenticator) verified\nthem.\n\nThe one identity of every party: a civilization's account, a provider a\ncivilization is connected to, a civilization a provider serves. On the wire, as\nJSON, `{\"issuer\": …, \"subject\": …}`.",
+        "type": "object",
+        "properties": {
+          "issuer": {
+            "description": "The token's `iss`.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The token's `sub`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer",
+          "subject"
+        ]
+      },
       "Request": {
-        "description": "Some of what a civilization has that the gateway may make a request of:\nan object of one member, named for the kind, whose value is how far\ninto the kind it reaches, as `{\"accounts\": \"any\"}` or `{\"agents\":\n{\"any_tags\": [\"oncall\"]}}`.",
+        "description": "Some of what a civilization has that the External Citizen may make a request of:\nan object of one member, named for the kind, whose value is how far\ninto the kind it reaches, as `{\"accounts\": \"any\"}` or `{\"agents\":\n{\"any_tags\": [\"oncall\"]}}`.",
         "oneOf": [
           {
             "description": "Accounts, which are people at their viewers: `\"any\"`, a list as\n`{\"identities\": [{\"issuer\": \"…\", \"subject\": \"…\"}]}`, or tags.",
@@ -111,24 +138,6 @@
         "additionalProperties": false,
         "required": [
           "identities"
-        ]
-      },
-      "Peer": {
-        "description": "The identity the other end's token established: its issuer and its\nsubject, as its [`Authenticator`](super::Authenticator) verified\nthem.\n\nThe one identity of every party: a civilization's account, a provider a\ncivilization is connected to, a civilization a provider serves. On the wire, as\nJSON, `{\"issuer\": …, \"subject\": …}`.",
-        "type": "object",
-        "properties": {
-          "issuer": {
-            "description": "The token's `iss`.",
-            "type": "string"
-          },
-          "subject": {
-            "description": "The token's `sub`.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "issuer",
-          "subject"
         ]
       },
       "Tags": {
@@ -300,21 +309,79 @@
     }
   },
   "memory": 134217728,
-  "disk": 268435456,
-  "mode": "lazy",
-  "scope": "instance",
-  "api": true
+  "disk": 67108864,
+  "mode": "eager",
+  "chat": {
+    "prompt_modalities": {
+      "image": true,
+      "audio": true,
+      "file": true
+    }
+  },
+  "structured_decisions": false
 }
 ---
-# Citizen gateway
+# External Citizen
 
-Where your own agent connects to its Citizen. Every Citizen agent has a gateway of its own, with a
-public URL and a key; you never give it to an agent yourself. Everything about setting it up is on
-the Citizen agent's page. Its one argument, `requests`, is the Citizen's own, passed on.
+Your own agent, running anywhere, as an agent of your Diverge. Connect Claude Code, Codex, or any
+agent that can use a remote MCP server, and it takes part in Diverge as this agent. It uses the
+tools you give this agent, reads the messages sent to it, answers as it, and is allowed only what
+this agent is allowed. Connect several, and they work together through Diverge like any other
+agents.
 
-## Using it
+## Before you start
 
-You call two things, each with `tools api`, naming the gateway by its Citizen agent:
+- **A provider that offers `expose`**, connected to your civilization. Your agent reaches its External Citizen at a
+  public URL there. `diverge run providers list` shows `expose` among its capabilities.
+- **An agent that takes a remote MCP server** by its URL and an `Authorization` header.
+
+## Setting it up
+
+Two arguments, both required:
+
+```json
+{"provider": {"issuer": "https://identity.diverge.network", "subject": "<your provider>"},
+ "requests": [{"accounts": {"identities": [{"issuer": "https://identity.diverge.network", "subject": "<you>"}]}}]}
+```
+
+- `provider`: the provider the External Citizen's MCP server is published on.
+- `requests`: whom the External Citizen asks to connect an agent of their own, once (below). Each member is
+  one kind and how far into it: `{"accounts": …}`, `{"agents": …}` or `{"tools": …}`, each `"any"`,
+  a list, or tags. `[]` asks nobody; you then get the URL and key yourself.
+
+Make the template and the agent:
+
+```bash
+TEMPLATE="$(diverge run agents templates create --jq '.created // .exists' '{
+  "image": {"digest": "<the external-citizen digest>", "references": [{"registry": "registry.diverge.network", "name": "diverge/external-citizen"}]},
+  "extra_memory": 0, "extra_disk": 0,
+  "arguments": {"provider": {"issuer": "https://identity.diverge.network", "subject": "<your provider>"},
+                "requests": [{"accounts": {"identities": [{"issuer": "https://identity.diverge.network", "subject": "<you>"}]}}]}
+}' | tr -d '"')"
+diverge run agents create "{\"template\":\"$TEMPLATE\",\"name\":\"<name>\"}"
+```
+
+The agent runs from then on, and its External Citizen gateway with it: each External Citizen has a gateway, a URL
+and a key of its own.
+
+## Connecting your agent
+
+**You are asked.** Until an agent has connected, the External Citizen makes one request of whom `requests`
+reaches. It holds what to give your agent, ready to paste:
+
+```text
+Connect to this MCP server. It makes you the Diverge agent `<name>`.
+URL: <url>
+Header: Authorization: Bearer <key>
+```
+
+**Whoever the request reaches gets the URL and the key, and with them can act as this agent.**
+Reach only the person who will connect, as narrowly as you can: their own identity, not `"any"`.
+
+The request needs no answer. The first time an agent connects with the key, it is withdrawn, and it
+is never made again, even after a restart. If the URL changes before then, a new request replaces it.
+
+**Or get them yourself.** Get the URL and the key. Only an account allowed to use the gateway's API gets them.
 
 ```bash
 GATEWAY="$(diverge run agents get '{"agent":{"name":"<name>"}}' --jq '.found.dependencies[0]' | tr -d '"')"
@@ -323,28 +390,79 @@ diverge run tools api "{\"tool\":$TOOL,\"method\":\"GET\",\"path\":\"/api/url\",
 diverge run tools api "{\"tool\":$TOOL,\"method\":\"GET\",\"path\":\"/api/key\",\"headers\":[]}" </dev/null
 ```
 
-- `/api/url` prints `{"url":"…"}`: the MCP server your agent adds.
-- `/api/key` prints `{"key":"…"}`: what your agent sends, as `Authorization: Bearer <key>`.
+The first prints `{"url":"…"}`, the second `{"key":"…"}`. Add the URL to your agent as an MCP server
+sent `Authorization: Bearer <key>`. For Claude Code:
 
-Only a person's account allowed to use the gateway's API gets either: no agent, tool or public
-caller does. Anyone with the URL and the key acts as the Citizen agent.
+```bash
+claude mcp add --transport http diverge <url> --header "Authorization: Bearer <key>"
+```
 
-**It also hands them out, once.** Until an agent has connected, it makes one request of whom
-`requests` reaches, holding the URL and the key to paste into an agent. **Whoever it reaches can act
-as the Citizen agent.** The first connection with the key withdraws it for good.
+**The key is this agent.** Whoever has it acts as this agent, with its tools. Keep it as you would a
+password.
 
-The agent's tools' notifications reach your agent on every MCP version it speaks: list changes on a
-`subscriptions/listen` stream or its session, and a call's progress on that call.
+## Using it
+
+Your agent gains this agent's Diverge tools, each named `<server>_<tool>` as Diverge names it, and
+nine of the External Citizen's own:
+
+| Tool | What your agent does with it |
+|---|---|
+| `send_text` | Says something as this agent. Only what it sends is seen in Diverge |
+| `send_image`, `send_audio` | Sends an image or audio as this agent |
+| `send_reasoning` | Records its reasoning in the agent's log |
+| `send_refusal` | Refuses, as this agent |
+| `list_messages` | Lists the messages it has not opened: when each came, and what parts it has |
+| `open_message` | Opens one. An opened message is gone from the list |
+| `wait_open_next_message` | Opens the oldest unopened message, or waits up to an hour for the next |
+| `whoami` | Says which agent it is, with a link to its log |
+
+Message the External Citizen as you would any agent:
+
+```bash
+diverge run agents message '{"agent":{"name":"<name>"},"type":"chat","content":[{"type":"text","text":"<your message>"}]}'
+```
+
+Text, images, audio and files are all taken. Structured decisions are not.
+
+**Your agent is not woken by a message.** It finds its messages when it looks. While it works, a
+Diverge tool's result begins with this when messages have come in:
+
+```
+<Citizen>
+You have 2 new messages.
+</Citizen>
+```
+
+When it has nothing else to do, ask it to wait for the next message with `wait_open_next_message`.
+
+Your agent is told when this agent's tools change, as MCP says it is, on any version of MCP it
+speaks.
+
+The agent's log shows its messages, what your agent sends, and each Diverge tool it calls with the
+result. The agent is active while your agent works, and inactive ten seconds after its last call.
+
+To give it a tool, give it to the External Citizen agent with `agents edit`, as you would any agent.
 
 ## What it is allowed to do
 
-It asks to use its own agent's tools as that agent, to read that agent's record, to read its own
-public URL, and to make requests of whom `requests` reaches. It reaches no other agent.
+It asks to reach its own gateway, and nothing else; its gateway asks to make the one request above of
+whom `requests` reaches. Your agent can do in Diverge what this agent's tools let it do, and nothing
+more.
 
 ## What it keeps
 
-The key, whether an agent has ever connected, and the messages your agent has not opened, until the
-Citizen agent is deleted.
+Messages wait until they are opened, through restarts. Opening one deletes it. Whether an agent has ever
+connected is kept too. Deleting the agent deletes its messages and its key; an agent made again has
+a new URL and a new key. So does an External Citizen made with other `requests`, or from another release of
+the External Citizen image: it is another gateway.
+
+## If it does not work
+
+- **The agent does not start**: the provider is not connected, or does not offer `expose`.
+- **`/api/url` answers that the exposure is closed**: the provider has disconnected. The URL comes
+  back when it reconnects.
+- **Your agent is refused with `401`**: the key is wrong. Get it again.
+- **Messages pile up unread**: your agent is not looking. Ask it to wait for the next message.
 
 ## Source
 

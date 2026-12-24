@@ -1,7 +1,7 @@
-# The image `citizen-gateway`: the tool an agent of your own reaches
+# The image `external-citizen-gateway`: the tool an agent of your own reaches
 # Diverge through, by MCP, at a public URL and with its own key.
 [package]
-name = "citizen-gateway"
+name = "external-citizen-gateway"
 publish = false
 # The image's version: what a release tags it with. The two images are
 # released apart, so each has its own.
@@ -12,7 +12,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "citizen-gateway"
+name = "external-citizen-gateway"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,9 +1,9 @@
-# Citizen: connect an agent of your own, running anywhere, into Diverge
+# External Citizen: connect an agent of your own, running anywhere, into Diverge
 # as a member of it. Two images: the agent that stands for it inside
 # Diverge, and the gateway it reaches Diverge through.
 [workspace]
 resolver = "3"
-members = ["Citizen", "Citizen-Gateway"]
+members = ["External-Citizen", "External-Citizen-Gateway"]
 
 [workspace.package]
 edition = "2024"
