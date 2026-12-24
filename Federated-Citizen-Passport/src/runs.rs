@@ -1,17 +1,21 @@
-//! The agent's log, read: when its runs begin and end, and where each
-//! message this passport delivered entered them.
+//! The agent's log, read: when its runs begin and end, and where the
+//! messages this passport sent landed.
 //!
 //! The rules:
 //!
 //! 1. **A run begins at `active`**, and is told, and numbered, at the next
 //!    entry. An `active` with no entry before its `inactive` is no run: the
 //!    agent was used, and did not run.
-//! 2. **A run ends at `inactive`**, or at `undeployed`.
-//! 3. **Each message in a run is told once, by its key**, at its first
-//!    part, with the number of the run it is in. Which of them this
-//!    passport delivered is known by their keys alone
-//!    ([`link`](crate::link)).
-//! 4. The log is read in its order, and what it tells is told in that
+//! 2. **A run ends at `inactive`**, or at `undeployed`, which also says
+//!    the agent's program is gone, with everything it had accepted.
+//! 3. **A message this passport sent is told once, as it lands**: its
+//!    echo. A chat's echo is the first of its user parts, a part whose
+//!    `sender` is this passport's own tool template under a key not told
+//!    before it; a structured decision's is its `user_structured_decisions`
+//!    with this passport as its `sender`, told with the log's id for it.
+//! 4. **An answer to a structured decision** is told with the log's id of
+//!    the decision it answers.
+//! 5. The log is read in its order, and what it tells is told in that
 //!    order ([`link`](crate::link)).
 
 use serde_json::Value;
@@ -25,8 +29,24 @@ pub struct State {
     pub running: bool,
     /// How many runs have begun: the number of the last (rule 1).
     pub runs: u64,
-    /// The key of the last message told (rule 3).
-    told: Option<String>,
+    /// The key of the last message part read (rule 3).
+    last: Option<String>,
+}
+
+impl State {
+    /// The number of the run going now, where one is.
+    pub fn current(&self) -> Option<u64> {
+        self.running.then_some(self.runs)
+    }
+}
+
+/// What a message of this passport's landed as (rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Echo {
+    /// A chat.
+    Chat,
+    /// A structured decision, under the log's id for it.
+    Decision(u64),
 }
 
 /// What one entry tells.
@@ -36,8 +56,13 @@ pub enum Told {
     Begin,
     /// Rule 2.
     End,
-    /// Rule 3: the message of the key is in the run of the number.
-    Message { key: String, run: u64 },
+    /// Rule 2: the agent's program is gone.
+    Gone,
+    /// Rule 3: a message of this passport's landed, in the run of the
+    /// number.
+    Echo { echo: Echo, run: u64 },
+    /// Rule 4: the answers to the decision of the log's id.
+    Answer { id: u64, decisions: Option<Value> },
 }
 
 /// One entry of the log, as its item: the object beside its kind.
@@ -48,43 +73,68 @@ pub fn item(entry: &Value) -> Option<&Value> {
     }
 }
 
-/// Rules 1 to 3: the state after one entry, and what it tells.
-pub fn step(state: &mut State, entry: &Value) -> Vec<Told> {
+/// Rule 3: whether the entry was sent by the passport of the template.
+fn ours(entry: &Value, own: &str) -> bool {
+    entry.get("sender").is_some_and(|sender| sender.get("type").and_then(Value::as_str) == Some("tool") && sender.get("template").and_then(Value::as_str) == Some(own))
+}
+
+/// Rules 1 to 4: the state after one entry, and what it tells. `own` is
+/// the passport's own tool template.
+pub fn step(state: &mut State, entry: &Value, own: &str) -> Vec<Told> {
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or_default();
-    let message = kind.starts_with("user_");
-    let key = entry.get("key").and_then(Value::as_str).filter(|_| message).map(str::to_string);
+    let mut told = Vec::new();
     match kind {
         "active" => {
             state.pending = true;
-            state.told = None;
-            Vec::new()
+            state.last = None;
+            return told;
         }
         "inactive" | "undeployed" => {
             state.pending = false;
-            state.told = None;
-            if std::mem::take(&mut state.running) { vec![Told::End] } else { Vec::new() }
-        }
-        "deployed" | "command" | "error" => Vec::new(),
-        _ if state.pending => {
-            state.pending = false;
-            state.running = true;
-            state.runs += 1;
-            let mut told = vec![Told::Begin];
-            if let Some(key) = key {
-                state.told = Some(key.clone());
-                told.push(Told::Message { key, run: state.runs });
+            state.last = None;
+            if std::mem::take(&mut state.running) {
+                told.push(Told::End);
             }
-            told
-        }
-        _ if state.running => match key {
-            Some(key) if state.told.as_ref() != Some(&key) => {
-                state.told = Some(key.clone());
-                vec![Told::Message { key, run: state.runs }]
+            if kind == "undeployed" {
+                told.push(Told::Gone);
             }
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
+            return told;
+        }
+        "deployed" | "command" | "error" => return told,
+        _ => {}
     }
+    if state.pending {
+        state.pending = false;
+        state.running = true;
+        state.runs += 1;
+        told.push(Told::Begin);
+    }
+    let id = entry.get("id").and_then(Value::as_u64);
+    match kind {
+        "user_structured_decisions" => {
+            if ours(entry, own)
+                && let Some(id) = id
+            {
+                told.push(Told::Echo { echo: Echo::Decision(id), run: state.runs });
+            }
+        }
+        "structured_decisions_response" => {
+            if let Some(id) = id {
+                told.push(Told::Answer { id, decisions: entry.get("decisions").cloned() });
+            }
+        }
+        _ if kind.starts_with("user_") => {
+            let key = entry.get("key").and_then(Value::as_str).map(str::to_string);
+            if key.is_some() && key != state.last {
+                state.last = key;
+                if ours(entry, own) {
+                    told.push(Told::Echo { echo: Echo::Chat, run: state.runs });
+                }
+            }
+        }
+        _ => {}
+    }
+    told
 }
 
 #[cfg(test)]
@@ -92,37 +142,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn ours(key: &str) -> Value {
-        json!({ "type": "user_text_content", "key": key, "sender": { "type": "anything" } })
+    fn part(key: &str, template: &str) -> Value {
+        json!({ "type": "user_text_content", "key": key, "text": "x", "sender": { "type": "tool", "template": template, "owner": { "agent": { "template": "x", "index": 0 } } } })
     }
 
     fn walk(entries: &[Value]) -> (State, Vec<Told>) {
         let mut state = State::default();
-        let told = entries.iter().flat_map(|entry| step(&mut state, entry)).collect();
+        let told = entries.iter().flat_map(|entry| step(&mut state, entry, "passport")).collect();
         (state, told)
     }
 
     #[test]
-    fn a_message_that_begins_a_run_is_told_after_it() {
-        let (state, told) = walk(&[json!({ "type": "active" }), ours("k1"), ours("k1"), json!({ "type": "assistant_text_content" })]);
-        assert_eq!(told, vec![Told::Begin, Told::Message { key: "k1".into(), run: 1 }]);
-        assert!(state.running);
+    fn a_chat_of_ours_is_echoed_once_at_its_first_part() {
+        let (state, told) = walk(&[json!({ "type": "active" }), part("k1", "passport"), part("k1", "passport"), part("k2", "someone"), part("k3", "passport")]);
+        assert_eq!(told, vec![Told::Begin, Told::Echo { echo: Echo::Chat, run: 1 }, Told::Echo { echo: Echo::Chat, run: 1 }]);
+        assert_eq!(state.current(), Some(1));
     }
 
     #[test]
-    fn a_message_into_a_run_begun_joined_it() {
-        let (_, told) = walk(&[json!({ "type": "active" }), ours("c"), json!({ "type": "assistant_text_content", "key": "not a message" }), ours("k2"), ours("k2"), ours("k3"), json!({ "type": "inactive" })]);
+    fn a_decision_of_ours_is_echoed_with_its_id_and_its_answer_told() {
+        let decision = json!({ "type": "user_structured_decisions", "id": 4, "sender": { "type": "tool", "template": "passport", "owner": "template" } });
+        let others = json!({ "type": "user_structured_decisions", "id": 5, "sender": { "type": "client" } });
+        let answer = json!({ "type": "structured_decisions_response", "id": 4, "decisions": { "q": { "noul": "0.5" } } });
+        let (_, told) = walk(&[json!({ "type": "active" }), decision, others, answer, json!({ "type": "inactive" })]);
         assert_eq!(
             told,
-            vec![Told::Begin, Told::Message { key: "c".into(), run: 1 }, Told::Message { key: "k2".into(), run: 1 }, Told::Message { key: "k3".into(), run: 1 }, Told::End]
+            vec![
+                Told::Begin,
+                Told::Echo { echo: Echo::Decision(4), run: 1 },
+                Told::Answer { id: 4, decisions: Some(json!({ "q": { "noul": "0.5" } })) },
+                Told::End,
+            ]
         );
     }
 
     #[test]
-    fn being_used_is_no_run() {
+    fn being_used_is_no_run_and_undeployed_is_gone() {
         let (state, told) = walk(&[json!({ "type": "active" }), json!({ "type": "inactive" })]);
         assert!(told.is_empty());
         assert!(!state.running);
+        let (_, told) = walk(&[json!({ "type": "active" }), json!({ "type": "assistant_text_content" }), json!({ "type": "undeployed" })]);
+        assert_eq!(told, vec![Told::Begin, Told::End, Told::Gone]);
     }
 
     #[test]

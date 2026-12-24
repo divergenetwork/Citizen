@@ -20,22 +20,21 @@
 //!    the session: nothing is ever skipped.
 //! 3. **The agent's log is the only word on its runs** ([`runs`]). It is
 //!    read from the last time a run began or ended, then followed: the
-//!    citizen is told how the agent's runs stand, then the messages read
-//!    before it was followed, then each begin, end and message, in the
-//!    log's order.
-//! 4. **A chat delivery** is each of its messages, sent to the agent
-//!    between `<Citizen-{id}>` and `</Citizen-{id}>`, `{id}` the
-//!    civilization's, each watched only to learn the key the civilization
-//!    gave it. Once the log shows each in a run, it is `delivered` where
-//!    the run of the last is still going, `finished` where it has ended;
-//!    `not_delivered` at the first that could not be sent. Which it is is
-//!    worked out, and told, under the same lock the log is read under, so
-//!    it is told between that run's beginning and its end.
-//! 5. **A structured decision** is `not_delivered` where the passport's
-//!    `structured_decisions` is `false`. Otherwise it is sent as it came,
-//!    watched: `delivered` once the agent has it, then the agent's answer,
-//!    or none where its run ended without one ([`answered`]). It is not
-//!    kept in step with the runs.
+//!    citizen is told how the agent's runs stand, then what the log read
+//!    before it was followed says of the messages sent, then each begin,
+//!    end and landing, in the log's order.
+//! 4. **Every delivery is one message to the agent, unwatched, one at a
+//!    time** ([`Book`]): a chat, each of its messages between
+//!    `<Citizen-{id}>` and `</Citizen-{id}>`, `{id}` the civilization's; a
+//!    structured decision as it came, or `not_delivered` where the
+//!    passport's `structured_decisions` is `false`. It is `accepted` once
+//!    the agent's program has it, and `not_delivered` otherwise.
+//! 5. **Where it landed is read in the log**, by its echo, the messages
+//!    this passport sent landing in the order they were accepted. A chat
+//!    is then `placed`: whether the agent's run it landed in is still
+//!    going. A decision's answer is the agent's, or none where its run
+//!    ended without one ([`answered`]); it is not kept in step with the
+//!    runs. Nothing of a delivery is told before its acceptance.
 //! 6. **What the agent does as the citizen is emitted in lockstep**
 //!    ([`emit`]): once the log has been read as far as it stood when the
 //!    agent did it, so its run's beginning is told first, it is one step
@@ -48,8 +47,8 @@
 //! 8. **A request made over a link ends with it** ([`guarded`]).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use diverge_sdk::civilization::endpoints::agents::message;
@@ -66,15 +65,11 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::peers::PEERS;
 use crate::remote;
-use crate::runs::{self, Told};
+use crate::runs::{self, Echo, Told};
 use crate::{civilization, register};
 
 /// How long after a session ends another is made (rule 1).
 pub const RETRY: Duration = Duration::from_secs(5);
-
-/// How many keys seen in the log before their delivery learned them are
-/// kept (rule 4).
-const SEEN: usize = 256;
 
 /// What is said when the passport is not connected.
 pub const NOT_CONNECTED: &str = "not connected: the passport is not connected to the citizen right now";
@@ -156,6 +151,9 @@ pub enum Report {
     Run(bool),
     /// What became of a delivery.
     Outcome { id: u64, outcome: &'static str },
+    /// Where an accepted chat landed: whether the agent's run it is in is
+    /// still going.
+    Placed { id: u64, going: bool },
     /// The agent's answer to a decision, or none.
     Decided { key: String, decisions: Option<Value> },
 }
@@ -166,6 +164,7 @@ impl Report {
         match self {
             Report::Run(running) => ("/api/passport/run", json!({ "link": link, "running": running })),
             Report::Outcome { id, outcome } => ("/api/passport/outcome", json!({ "link": link, "id": id, "outcome": outcome })),
+            Report::Placed { id, going } => ("/api/passport/placed", json!({ "link": link, "id": id, "going": going })),
             Report::Decided { key, decisions } => ("/api/passport/decided", json!({ "link": link, "key": key, "decisions": decisions })),
         }
     }
@@ -180,84 +179,183 @@ enum Step {
     Emit(Value, oneshot::Sender<Result<(), String>>),
 }
 
-/// A chat delivery not yet seen whole in the log (rule 4).
-#[derive(Debug)]
-struct Chat {
-    /// How many messages it is.
-    needed: usize,
-    /// How many the log has shown.
-    shown: usize,
-    /// The number of the latest run one was shown in.
+/// What a delivery was, for its echo (rule 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    /// A chat.
+    Chat,
+    /// A structured decision, under the citizen's key for it.
+    Decision(String),
+}
+
+/// A delivery, of the session of the number (rule 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sent {
+    /// The session's link number.
+    session: u64,
+    /// The delivery's id.
+    id: u64,
+    /// What it was.
+    kind: Kind,
+}
+
+/// An echo read before its delivery's acceptance was known: the run it
+/// landed in, and, a decision's, its answer, once known.
+#[derive(Debug, Clone, PartialEq)]
+struct Early {
+    echo: Echo,
     run: u64,
+    answer: Option<Option<Value>>,
 }
 
-/// The chat deliveries a session waits to see in the log (rule 4).
+/// Rules 4 and 5: the messages sent, what became of them, and where they
+/// landed, for as long as the passport lives. Everything in it is told
+/// under its lock, so nothing of a delivery is told before its acceptance,
+/// and a placement between its run's beginning and its end.
 #[derive(Debug, Default)]
-pub struct Pending {
-    /// By delivery id.
-    chats: HashMap<u64, Chat>,
-    /// The delivery each learned key is of.
-    keys: HashMap<String, u64>,
-    /// Keys the log showed before their delivery learned them, and the
-    /// run each is in, oldest first.
-    seen: VecDeque<(String, u64)>,
-    /// The number of the run going now, as far as the log is read.
+pub struct Book {
+    /// The session open: its link number, and its queue.
+    session: Option<(u64, mpsc::UnboundedSender<Step>)>,
+    /// The delivery sent, its acceptance not yet known.
+    sent: Option<Sent>,
+    /// The deliveries accepted, not yet landed, in the order accepted.
+    accepted: VecDeque<Sent>,
+    /// An echo read while the delivery sent was not yet answered.
+    early: Option<Early>,
+    /// The decisions landed, waiting for their answers, by the log's id.
+    deciding: HashMap<u64, Sent>,
+    /// The agent's run going now, as the log is read.
     current: Option<u64>,
+    /// The last log entry read for what it says of the messages sent.
+    through: Option<u64>,
 }
 
-impl Pending {
-    /// A chat delivery of `needed` messages, waited for.
-    pub fn expect(&mut self, id: u64, needed: usize) {
-        self.chats.insert(id, Chat { needed, shown: 0, run: 0 });
-    }
-
-    /// One message of the delivery shown in the log; its outcome, once
-    /// every one is.
-    fn shown(&mut self, id: u64, run: u64) -> Option<Report> {
-        let chat = self.chats.get_mut(&id)?;
-        chat.shown += 1;
-        chat.run = chat.run.max(run);
-        if chat.shown < chat.needed {
-            return None;
+impl Book {
+    /// A report, told by the session of the number, where it is the open
+    /// one.
+    fn report(&self, session: u64, report: Report) {
+        if let Some((open, steps)) = self.session.as_ref()
+            && *open == session
+        {
+            let _ = steps.send(Step::Report(report));
         }
-        let run = chat.run;
-        self.chats.remove(&id);
-        Some(Report::Outcome { id, outcome: if self.current == Some(run) { "delivered" } else { "finished" } })
     }
 
-    /// The run going now, as far as the log is read.
-    pub fn going(&mut self, current: Option<u64>) {
-        self.current = current;
+    /// The delivery `sent` is on its way.
+    fn sending(&mut self, sent: Sent) {
+        self.sent = Some(sent);
+        self.early = None;
     }
 
-    /// The key of one of the delivery's messages, learned.
-    pub fn learned(&mut self, id: u64, key: String) -> Option<Report> {
-        if let Some(at) = self.seen.iter().position(|(seen, _)| *seen == key) {
-            let (_, run) = self.seen.remove(at)?;
-            return self.shown(id, run);
+    /// The delivery on its way was accepted, or not.
+    fn answered(&mut self, accepted: bool) {
+        let Some(sent) = self.sent.take() else { return };
+        self.report(sent.session, Report::Outcome { id: sent.id, outcome: if accepted { "accepted" } else { "not_delivered" } });
+        let early = self.early.take();
+        if !accepted {
+            return;
         }
-        self.keys.insert(key, id);
-        None
+        match early {
+            Some(early) => self.landed(sent, early),
+            None => self.accepted.push_back(sent),
+        }
     }
 
-    /// The log shows the message of the key.
-    pub fn logged(&mut self, key: String, run: u64) -> Option<Report> {
-        if let Some(id) = self.keys.remove(&key) {
-            return self.shown(id, run);
+    /// A message of this passport's landed, in the run of the number.
+    fn echoed(&mut self, echo: Echo, run: u64) {
+        let early = Early { echo, run, answer: None };
+        if let Some(sent) = self.accepted.pop_front() {
+            self.landed(sent, early);
+        } else if self.sent.is_some() && self.early.is_none() {
+            self.early = Some(early);
         }
-        if self.seen.len() >= SEEN {
-            self.seen.pop_front();
-        }
-        self.seen.push_back((key, run));
-        None
     }
 
-    /// The delivery could not be sent: its outcome, where it was still
-    /// waited for.
-    pub fn failed(&mut self, id: u64) -> Option<Report> {
-        self.keys.retain(|_, of| *of != id);
-        self.chats.remove(&id).map(|_| Report::Outcome { id, outcome: "not_delivered" })
+    /// The delivery `sent` landed as `early` says.
+    fn landed(&mut self, sent: Sent, early: Early) {
+        match (&sent.kind, early.echo) {
+            (Kind::Chat, Echo::Chat) => self.report(sent.session, Report::Placed { id: sent.id, going: self.current == Some(early.run) }),
+            (Kind::Decision(key), Echo::Decision(id)) => match early.answer {
+                Some(decisions) => self.report(sent.session, Report::Decided { key: key.clone(), decisions: decisions.as_ref().map(answered) }),
+                None => {
+                    self.deciding.insert(id, sent);
+                }
+            },
+            // Not the delivery's: it waits for its own.
+            _ => self.accepted.push_front(sent),
+        }
     }
+
+    /// The answers to the decision of the log's id.
+    fn answer(&mut self, id: u64, decisions: Option<Value>) {
+        if let Some(sent) = self.deciding.remove(&id) {
+            if let Kind::Decision(key) = sent.kind {
+                self.report(sent.session, Report::Decided { key, decisions: decisions.as_ref().map(answered) });
+            }
+        } else if let Some(early) = self.early.as_mut()
+            && early.echo == Echo::Decision(id)
+        {
+            early.answer = Some(decisions);
+        }
+    }
+
+    /// The agent's run ended: a decision landed and not answered never
+    /// will be.
+    fn ended(&mut self) {
+        for (_, sent) in std::mem::take(&mut self.deciding) {
+            if let Kind::Decision(key) = sent.kind {
+                self.report(sent.session, Report::Decided { key, decisions: None });
+            }
+        }
+        if let Some(early) = self.early.as_mut()
+            && matches!(early.echo, Echo::Decision(_))
+            && early.answer.is_none()
+        {
+            early.answer = Some(None);
+        }
+    }
+
+    /// The agent's program is gone, with everything it had accepted.
+    fn gone(&mut self) {
+        self.ended();
+        for sent in std::mem::take(&mut self.accepted) {
+            match sent.kind {
+                Kind::Chat => self.report(sent.session, Report::Placed { id: sent.id, going: false }),
+                Kind::Decision(key) => self.report(sent.session, Report::Decided { key, decisions: None }),
+            }
+        }
+    }
+
+    /// What one entry of the log says of the messages sent, where it was
+    /// not read for it before.
+    fn read(&mut self, index: Option<u64>, told: &[Told]) {
+        if let Some(index) = index {
+            if self.through.is_some_and(|through| index <= through) {
+                return;
+            }
+            self.through = Some(index);
+        }
+        for told in told {
+            match told {
+                Told::Echo { echo, run } => self.echoed(echo.clone(), *run),
+                Told::Answer { id, decisions } => self.answer(*id, decisions.clone()),
+                Told::End => self.ended(),
+                Told::Gone => self.gone(),
+                Told::Begin => {}
+            }
+        }
+    }
+}
+
+/// Rule 4: the book.
+static BOOK: Mutex<Option<Book>> = Mutex::const_new(None);
+
+/// Rule 4: one delivery on its way at a time, whatever session it is of.
+static SENDING: Mutex<()> = Mutex::const_new(());
+
+/// The book, locked.
+async fn book() -> tokio::sync::MappedMutexGuard<'static, Book> {
+    tokio::sync::MutexGuard::map(BOOK.lock().await, |book| book.get_or_insert_with(Book::default))
 }
 
 /// One session's own (rules 1 and 2).
@@ -265,15 +363,13 @@ impl Pending {
 struct Session {
     /// Its queue.
     steps: mpsc::UnboundedSender<Step>,
-    /// Its chat deliveries waited for.
-    pending: Arc<Mutex<Pending>>,
+    /// Its deliveries, to send one at a time.
+    deliveries: mpsc::UnboundedSender<Delivery>,
 }
 
 impl Session {
-    fn report(&self, report: Option<Report>) {
-        if let Some(report) = report {
-            let _ = self.steps.send(Step::Report(report));
-        }
+    fn report(&self, report: Report) {
+        let _ = self.steps.send(Step::Report(report));
     }
 }
 
@@ -502,7 +598,10 @@ async fn linked() -> Result<(), String> {
     };
     let mut stopped = tokio::spawn(queue(link, send, queued));
     let (reading, read) = watch::channel(Read::default());
-    let session = Session { steps: steps.clone(), pending: Arc::new(Mutex::new(Pending::default())) };
+    let (to_send, sendable) = mpsc::unbounded_channel();
+    tokio::spawn(deliverer(link, sendable));
+    let session = Session { steps: steps.clone(), deliveries: to_send };
+    book().await.session = Some((link, steps.clone()));
     CONNECTED.send_replace(Some(Connection { link, gateway: gateway.clone(), steps, read }));
     tokio::join!(refresh_tools(&gateway), refresh_resources(&gateway));
     lists_changed().await;
@@ -510,9 +609,9 @@ async fn linked() -> Result<(), String> {
         handed(&session, &data);
     }
     let mut state = runs::State::default();
-    // Rule 3: the messages the log showed before it was read live, told
-    // once how the agent's runs stand is.
-    let mut early: Vec<(String, u64)> = Vec::new();
+    // Rule 3: what the log read before it was followed says of the messages
+    // sent, told once how the agent's runs stand is.
+    let mut early: Vec<(Option<u64>, Vec<Told>)> = Vec::new();
     loop {
         tokio::select! {
             stopped = &mut stopped => return Err(stopped.unwrap_or_else(|error| error.to_string())),
@@ -537,21 +636,23 @@ async fn linked() -> Result<(), String> {
                         let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
                         let Some(entry) = runs::item(&entry) else { continue };
                         let live = reading.borrow().live;
-                        // Rule 4: read, and told, under the lock outcomes are
-                        // worked out under.
-                        let mut pending = session.pending.lock().await;
-                        let told = runs::step(&mut state, entry);
-                        pending.going(state.running.then_some(state.runs));
-                        for told in told {
-                            match told {
-                                Told::Begin if live => session.report(Some(Report::Run(true))),
-                                Told::End if live => session.report(Some(Report::Run(false))),
-                                Told::Begin | Told::End => {}
-                                Told::Message { key, run } if live => session.report(pending.logged(key, run)),
-                                Told::Message { key, run } => early.push((key, run)),
+                        // Rule 5: read, and told, under the book's lock.
+                        let mut book = book().await;
+                        let told = runs::step(&mut state, entry, &registered.template);
+                        if live {
+                            for told in &told {
+                                match told {
+                                    Told::Begin => session.report(Report::Run(true)),
+                                    Told::End => session.report(Report::Run(false)),
+                                    _ => {}
+                                }
                             }
+                            book.current = state.current();
+                            book.read(index(entry), &told);
+                        } else {
+                            early.push((index(entry), told));
                         }
-                        drop(pending);
+                        drop(book);
                         // Rule 6: read this far, once what it tells is queued.
                         if let Some(index) = index(entry) {
                             reading.send_modify(|read| read.index = Some(read.index.map_or(index, |last| last.max(index))));
@@ -559,12 +660,13 @@ async fn linked() -> Result<(), String> {
                     }
                     // Rule 3: where the agent's runs stand, then followed.
                     logs::server::response::Frame::Watch => {
-                        session.report(Some(Report::Run(state.running)));
-                        let mut pending = session.pending.lock().await;
-                        for (key, run) in early.drain(..) {
-                            session.report(pending.logged(key, run));
+                        let mut book = book().await;
+                        session.report(Report::Run(state.running));
+                        book.current = state.current();
+                        for (index, told) in early.drain(..) {
+                            book.read(index, &told);
                         }
-                        drop(pending);
+                        drop(book);
                         reading.send_modify(|read| read.live = true);
                     }
                     logs::server::response::Frame::Forbidden => return Err("the passport may not read its agent's log".to_string()),
@@ -598,12 +700,12 @@ pub fn call_id() -> String {
     format!("call{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// One delivery, handed to its own task.
+/// One delivery, to its session's deliverer.
 fn handed(session: &Session, data: &str) {
     match serde_json::from_str::<Delivery>(data) {
         Ok(Delivery::Hello { .. }) => {}
         Ok(delivery) => {
-            tokio::spawn(deliver(session.clone(), delivery));
+            let _ = session.deliveries.send(delivery);
         }
         Err(error) => eprintln!("link: a delivery was not one: {error}"),
     }
@@ -634,124 +736,51 @@ pub fn wrapped(civilization: &str, content: &[ContentBlock]) -> Vec<ContentBlock
     wrapped
 }
 
-/// One message to the agent, watched: its stream, and what keeps it open.
-async fn watched(message: message::client::request::Message) -> Option<(message::client::execute::ExecuteStream, impl Send + 'static)> {
+/// Rule 4: the session's deliveries, each sent once the one before is
+/// answered. A delivery sent goes on to its answer of its own, should the
+/// session end meanwhile, so the book always learns it.
+async fn deliverer(session: u64, mut deliveries: mpsc::UnboundedReceiver<Delivery>) {
+    while let Some(delivery) = deliveries.recv().await {
+        let _ = tokio::spawn(deliver(session, delivery)).await;
+    }
+}
+
+/// Rule 4: one delivery, sent to the agent unwatched, and its answer.
+async fn deliver(session: u64, delivery: Delivery) {
+    let Some(registered) = register::registered() else { return };
+    let (id, kind, message) = match delivery {
+        Delivery::Hello { .. } => return,
+        Delivery::Chat { id, messages } => {
+            let civilization = registered.arguments.civilization.to_string();
+            let content = messages.iter().flat_map(|sent| wrapped(&civilization, &sent.content)).collect();
+            (id, Kind::Chat, message::client::request::Message::Chat { content })
+        }
+        Delivery::Decision { id, decision } => {
+            if !registered.arguments.structured_decisions {
+                book().await.report(session, Report::Outcome { id, outcome: "not_delivered" });
+                return;
+            }
+            (id, Kind::Decision(decision.key), message::client::request::Message::StructuredDecisions { content: decision.content, questions: decision.questions })
+        }
+    };
+    let _one = SENDING.lock().await;
+    book().await.sending(Sent { session, id, kind });
+    let accepted = matches!(sent(message).await, Some(message::server::response::Frame::Delivered));
+    book().await.answered(accepted);
+}
+
+/// Rule 4: one message to the agent, unwatched: its one answer, or `None`
+/// where it was not sent.
+async fn sent(message: message::client::request::Message) -> Option<message::server::response::Frame> {
     let handle = civilization::handle().await.ok()?;
-    let request = message::client::request::Frame { agent: agent().ok()?, account: None, message, watch: Some(true), relay: None };
-    match message::client::execute::watch(&handle, &request).await {
-        Ok(opened) => Some(opened),
+    let request = message::client::request::Frame { agent: agent().ok()?, account: None, message, watch: None, relay: None };
+    match message::client::execute::execute(&handle, &request).await {
+        Ok(frame) => Some(frame),
         Err(_) => {
             civilization::forget().await;
             None
         }
     }
-}
-
-/// One frame of a watched message: `Ok(None)` for its delivery, the item
-/// of an entry, or `Err` where the watch has ended.
-fn entry_item(frame: message::server::response::Frame) -> Result<Option<Value>, ()> {
-    match frame {
-        message::server::response::Frame::Delivered => Ok(None),
-        message::server::response::Frame::Item(entry) => {
-            let entry = serde_json::to_value(&entry).map_err(|_| ())?;
-            Ok(runs::item(&entry).cloned())
-        }
-        _ => Err(()),
-    }
-}
-
-/// Rules 4 and 5: one delivery.
-async fn deliver(session: Session, delivery: Delivery) {
-    match delivery {
-        Delivery::Hello { .. } => {}
-        Delivery::Chat { id, messages } => chat(&session, id, messages).await,
-        Delivery::Decision { id, decision } => {
-            let taken = register::registered().is_some_and(|registered| registered.arguments.structured_decisions);
-            if !taken {
-                session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
-                return;
-            }
-            decide(&session, id, decision).await;
-        }
-    }
-}
-
-/// Rule 4: each message sent, its key learned, and the rest of its watch
-/// read to its end.
-async fn chat(session: &Session, id: u64, messages: Vec<Message>) {
-    let civilization = register::registered().map(|registered| registered.arguments.civilization.to_string());
-    let (Some(civilization), false) = (civilization, messages.is_empty()) else {
-        session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
-        return;
-    };
-    session.pending.lock().await.expect(id, messages.len());
-    for sent in messages {
-        let message = message::client::request::Message::Chat { content: wrapped(&civilization, &sent.content) };
-        let Some((mut frames, keep)) = watched(message).await else {
-            let report = session.pending.lock().await.failed(id);
-            session.report(report);
-            return;
-        };
-        let mut key = None;
-        while let Some(Ok(frame)) = frames.next().await {
-            match entry_item(frame) {
-                Ok(Some(item)) => {
-                    if let Some(found) = item.get("key").and_then(Value::as_str) {
-                        key = Some(found.to_string());
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(()) => break,
-            }
-        }
-        let Some(key) = key else {
-            let report = session.pending.lock().await.failed(id);
-            session.report(report);
-            return;
-        };
-        // Told under the lock it was worked out under (rule 4).
-        let mut pending = session.pending.lock().await;
-        session.report(pending.learned(id, key));
-        drop(pending);
-        tokio::spawn(async move {
-            let _keep = keep;
-            while frames.next().await.is_some() {}
-        });
-    }
-}
-
-/// Rule 5: a decision sent, watched, and its answer reported.
-async fn decide(session: &Session, id: u64, decision: Decision) {
-    let message = message::client::request::Message::StructuredDecisions { content: decision.content.clone(), questions: decision.questions.clone() };
-    let Some((mut frames, _keep)) = watched(message).await else {
-        session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
-        return;
-    };
-    let mut told = false;
-    let mut asked: Option<Value> = None;
-    let mut decisions: Option<Value> = None;
-    while let Some(Ok(frame)) = frames.next().await {
-        let Ok(item) = entry_item(frame) else { break };
-        if !told {
-            told = true;
-            session.report(Some(Report::Outcome { id, outcome: "delivered" }));
-        }
-        let Some(item) = item else { continue };
-        match item.get("type").and_then(Value::as_str) {
-            Some("user_structured_decisions") if asked.is_none() => asked = item.get("id").cloned(),
-            Some("structured_decisions_response") if asked.is_some() && item.get("id") == asked.as_ref() => {
-                decisions = item.get("decisions").map(answered);
-                break;
-            }
-            _ => {}
-        }
-    }
-    if !told {
-        session.report(Some(Report::Outcome { id, outcome: "not_delivered" }));
-        return;
-    }
-    session.report(Some(Report::Decided { key: decision.key, decisions }));
 }
 
 /// Rule 5: the agent's answers, as a run's response says them: each
@@ -776,6 +805,7 @@ pub fn answered(decisions: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn a_message_is_between_the_civilizations_tags() {
@@ -789,55 +819,129 @@ mod tests {
         assert_eq!(answered(&decisions), json!({ "q1": { "probabilities": { "a": "0.7", "b": "0.3" } }, "q2": { "probabilities": ["0.5", "0.5"] }, "q3": { "noul": "0.2" } }));
     }
 
-    #[test]
-    fn a_delivery_is_whole_once_the_log_shows_every_message() {
-        let mut pending = Pending::default();
-        pending.going(Some(1));
-        pending.expect(1, 2);
-        assert_eq!(pending.learned(1, "a".into()), None);
-        assert_eq!(pending.logged("a".into(), 1), None, "one of two");
-        // The second is in the log before its key is learned.
-        assert_eq!(pending.logged("b".into(), 1), None);
-        assert_eq!(pending.learned(1, "b".into()), Some(Report::Outcome { id: 1, outcome: "delivered" }), "its run is going");
+    /// A book with a session of link 1, and what it reports.
+    fn booked() -> (Book, mpsc::UnboundedReceiver<Step>) {
+        let (steps, reported) = mpsc::unbounded_channel();
+        (Book { session: Some((1, steps)), ..Book::default() }, reported)
+    }
+
+    fn reported(steps: &mut mpsc::UnboundedReceiver<Step>) -> Vec<Report> {
+        let mut all = Vec::new();
+        while let Ok(Step::Report(report)) = steps.try_recv() {
+            all.push(report);
+        }
+        all
+    }
+
+    fn chat(id: u64) -> Sent {
+        Sent { session: 1, id, kind: Kind::Chat }
+    }
+
+    fn landed(echo: Echo, run: u64) -> Vec<Told> {
+        vec![Told::Echo { echo, run }]
     }
 
     #[test]
-    fn a_delivery_whose_run_has_ended_is_finished() {
-        let mut pending = Pending::default();
-        pending.going(Some(1));
-        pending.expect(2, 1);
-        assert_eq!(pending.logged("c".into(), 1), None);
-        // Its run ends, and another begins, before its key is learned.
-        pending.going(None);
-        pending.going(Some(2));
-        assert_eq!(pending.learned(2, "c".into()), Some(Report::Outcome { id: 2, outcome: "finished" }), "not the run going now");
+    fn a_chat_is_accepted_then_placed_where_it_landed() {
+        let (mut book, mut steps) = booked();
+        book.current = Some(3);
+        book.sending(chat(1));
+        book.answered(true);
+        book.read(Some(10), &landed(Echo::Chat, 3));
+        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 1, outcome: "accepted" }, Report::Placed { id: 1, going: true }]);
     }
 
     #[test]
-    fn a_delivery_over_two_runs_is_of_the_last() {
-        let mut pending = Pending::default();
-        pending.going(Some(4));
-        pending.expect(3, 2);
-        pending.learned(3, "e".into());
-        pending.learned(3, "f".into());
-        pending.logged("e".into(), 3);
-        assert_eq!(pending.logged("f".into(), 4), Some(Report::Outcome { id: 3, outcome: "delivered" }));
+    fn an_echo_before_its_acceptance_is_told_after_it() {
+        let (mut book, mut steps) = booked();
+        book.current = Some(2);
+        book.sending(chat(4));
+        book.read(Some(10), &landed(Echo::Chat, 2));
+        assert!(reported(&mut steps).is_empty(), "nothing before the acceptance");
+        // The run it landed in ends before the acceptance is known.
+        book.current = None;
+        book.answered(true);
+        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 4, outcome: "accepted" }, Report::Placed { id: 4, going: false }]);
     }
 
     #[test]
-    fn a_delivery_not_sent_is_not_delivered_once() {
-        let mut pending = Pending::default();
-        pending.expect(3, 2);
-        pending.learned(3, "d".into());
-        assert_eq!(pending.failed(3), Some(Report::Outcome { id: 3, outcome: "not_delivered" }));
-        assert_eq!(pending.failed(3), None);
-        assert_eq!(pending.logged("d".into(), 1), None, "a key of a failed delivery is nobody's");
+    fn messages_land_in_the_order_accepted_and_a_stray_echo_is_nobodys() {
+        let (mut book, mut steps) = booked();
+        book.current = Some(1);
+        book.read(Some(5), &landed(Echo::Chat, 1));
+        for id in [1, 2] {
+            book.sending(chat(id));
+            book.answered(true);
+        }
+        reported(&mut steps);
+        book.read(Some(6), &landed(Echo::Chat, 1));
+        book.read(Some(6), &landed(Echo::Chat, 1));
+        assert_eq!(reported(&mut steps), vec![Report::Placed { id: 1, going: true }], "an entry is read once");
+        book.read(Some(7), &landed(Echo::Chat, 1));
+        assert_eq!(reported(&mut steps), vec![Report::Placed { id: 2, going: true }]);
+    }
+
+    #[test]
+    fn a_decision_is_answered_by_its_id_or_with_none_when_its_run_ends() {
+        let (mut book, mut steps) = booked();
+        book.sending(Sent { session: 1, id: 1, kind: Kind::Decision("k".into()) });
+        book.answered(true);
+        book.read(Some(1), &landed(Echo::Decision(7), 1));
+        book.read(Some(2), &[Told::Answer { id: 8, decisions: None }]);
+        book.read(Some(3), &[Told::Answer { id: 7, decisions: Some(json!({ "q": { "choice": "a", "probabilities": { "a": "1" } } })) }]);
+        assert_eq!(
+            reported(&mut steps),
+            vec![Report::Outcome { id: 1, outcome: "accepted" }, Report::Decided { key: "k".into(), decisions: Some(json!({ "q": { "probabilities": { "a": "1" } } })) }]
+        );
+        book.sending(Sent { session: 1, id: 2, kind: Kind::Decision("j".into()) });
+        // Landed, and its run ended, before its acceptance was known.
+        book.read(Some(4), &landed(Echo::Decision(9), 2));
+        book.read(Some(5), &[Told::End]);
+        book.answered(true);
+        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 2, outcome: "accepted" }, Report::Decided { key: "j".into(), decisions: None }]);
+    }
+
+    #[test]
+    fn what_the_agents_program_had_is_gone_with_it() {
+        let (mut book, mut steps) = booked();
+        book.sending(chat(1));
+        book.answered(true);
+        book.sending(Sent { session: 1, id: 2, kind: Kind::Decision("k".into()) });
+        book.answered(true);
+        reported(&mut steps);
+        book.read(Some(1), &[Told::End, Told::Gone]);
+        assert_eq!(reported(&mut steps), vec![Report::Placed { id: 1, going: false }, Report::Decided { key: "k".into(), decisions: None }]);
+    }
+
+    #[test]
+    fn what_was_sent_by_an_earlier_session_lands_and_is_told_to_nobody() {
+        let (mut book, mut steps) = booked();
+        book.sending(Sent { session: 0, id: 9, kind: Kind::Chat });
+        book.answered(true);
+        book.sending(chat(1));
+        book.answered(true);
+        reported(&mut steps);
+        book.read(Some(1), &landed(Echo::Chat, 1));
+        assert!(reported(&mut steps).is_empty(), "the earlier session's message landed first");
+        book.read(Some(2), &landed(Echo::Chat, 1));
+        assert_eq!(reported(&mut steps).len(), 1);
+    }
+
+    #[test]
+    fn a_delivery_not_accepted_lands_nowhere() {
+        let (mut book, mut steps) = booked();
+        book.sending(chat(1));
+        book.answered(false);
+        book.read(Some(1), &landed(Echo::Chat, 1));
+        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 1, outcome: "not_delivered" }]);
+        assert!(book.accepted.is_empty() && book.early.is_none());
     }
 
     #[test]
     fn reports_carry_their_link() {
         assert_eq!(Report::Run(true).written(4), ("/api/passport/run", json!({ "link": 4, "running": true })));
-        assert_eq!(Report::Outcome { id: 2, outcome: "joined" }.written(4).1, json!({ "link": 4, "id": 2, "outcome": "joined" }));
+        assert_eq!(Report::Outcome { id: 2, outcome: "accepted" }.written(4).1, json!({ "link": 4, "id": 2, "outcome": "accepted" }));
+        assert_eq!(Report::Placed { id: 2, going: true }.written(4), ("/api/passport/placed", json!({ "link": 4, "id": 2, "going": true })));
     }
 
     #[test]
@@ -884,7 +988,7 @@ mod tests {
         let (first, first_answered) = oneshot::channel();
         let (second, second_answered) = oneshot::channel();
         steps.send(Step::Emit(json!({ "type": "text", "text": "one" }), first)).unwrap();
-        steps.send(Step::Report(Report::Outcome { id: 1, outcome: "delivered" })).unwrap();
+        steps.send(Step::Report(Report::Outcome { id: 1, outcome: "accepted" })).unwrap();
         steps.send(Step::Emit(json!({ "type": "text", "text": "two" }), second)).unwrap();
         tokio::task::yield_now().await;
         while sent.lock().await.len() < 3 {

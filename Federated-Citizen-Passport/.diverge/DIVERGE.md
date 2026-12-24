@@ -137,6 +137,10 @@ these tools, named `citizen-<id>_<tool>`:
 - **A send answers only once it shows in the citizen's run there.** One that fails does not show
   there. The one exception is a connection lost at that very moment: the send may already show, in a
   run of the citizen's that then ends with an error.
+- **While the citizen is waiting for your agent to accept a message sent to it, your agent's sends fail**
+  and show nothing there. This lasts a moment, unless your agent is in a run of the other kind (a
+  structured decision while it chats, or a chat while it answers decisions), which the message waits
+  for.
 - **A call of the citizen's tools shows there first, then its result.** If the call cannot be shown,
   the tool is not called. If its result cannot be shown, your agent's call fails, though the tool ran.
 - **While the passport is not connected**, the citizen's tools are not listed, `whoami` and the sends
