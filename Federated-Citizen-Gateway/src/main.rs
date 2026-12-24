@@ -81,6 +81,7 @@ async fn serve() -> Result<(), String> {
         .route("/api/passport/resources/list", post(api::list_resources))
         .route("/api/passport/resources/read", post(api::read_resource))
         .route("/api/passport/emit", post(api::emit))
+        .route("/api/passport/emission", post(api::emission))
         .route("/api/passport/whoami", post(api::whoami));
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], diverge_sdk::container_proxy::inside::port()));
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;

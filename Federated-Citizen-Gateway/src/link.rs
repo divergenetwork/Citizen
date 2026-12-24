@@ -26,8 +26,9 @@
 //!    told on the watch when the passport reports it, or when the link
 //!    ends (`not_carried`).
 //! 6. **An emission is in lockstep with the agent.** What the home agent
-//!    does is handed to the open watch, numbered, and the passport is
-//!    answered only once the agent acknowledges it: emitted, or not. It
+//!    does is handed to the open watch at once, numbered, and its id
+//!    answered; its result is waited for apart ([`Link::emission`]), and
+//!    is known only once the agent acknowledges it: emitted, or not. It
 //!    fails at once where no watch takes it, and fails when the watch it
 //!    was handed to ends or is replaced, or the link ends. At most one is
 //!    outstanding; another meanwhile is refused.
@@ -58,11 +59,11 @@ pub enum Delivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// It reached the home agent, beginning its run; or, for a decision,
+    /// It is in a run the home agent is still in; or, for a decision,
     /// the home agent has it.
     Delivered,
-    /// It reached the home agent, in a run it was in already.
-    Joined,
+    /// It reached the home agent, in a run that has ended already.
+    Finished,
     /// The home agent could not be messaged.
     NotDelivered,
 }
@@ -71,7 +72,7 @@ impl Outcome {
     fn result(self) -> &'static str {
         match self {
             Outcome::Delivered => "delivered",
-            Outcome::Joined => "joined",
+            Outcome::Finished => "finished",
             Outcome::NotDelivered => "not_delivered",
         }
     }
@@ -95,6 +96,8 @@ pub enum NotEmitted {
     Busy,
     /// No watch took it.
     Unwatched,
+    /// No emission of the id is known.
+    Unknown,
 }
 
 /// The emission outstanding (rule 6).
@@ -106,6 +109,15 @@ struct Emitting {
     watch: u64,
     /// Where its answer goes.
     answer: oneshot::Sender<bool>,
+}
+
+/// An emission's answer, for the one who waits for it (rule 6).
+#[derive(Debug)]
+struct Answer {
+    /// The emission's id.
+    id: u64,
+    /// Its answer, once there is one.
+    answered: oneshot::Receiver<bool>,
 }
 
 /// What the link holds.
@@ -127,6 +139,8 @@ struct Inner {
     deciding: HashSet<String>,
     /// Rule 6.
     emitting: Option<Emitting>,
+    /// Rule 6: the last emission's answer, not yet waited for.
+    answer: Option<Answer>,
 }
 
 impl Inner {
@@ -246,8 +260,8 @@ impl Link {
     }
 
     /// Rule 6: what the home agent does, by the link of the number, handed
-    /// to the open watch; its answer, to wait for.
-    pub async fn emit(&self, link: u64, content: Content, watch: &Watch) -> Result<oneshot::Receiver<bool>, NotEmitted> {
+    /// to the open watch; its id.
+    pub async fn emit(&self, link: u64, content: Content, watch: &Watch) -> Result<u64, NotEmitted> {
         let mut inner = self.inner.lock().await;
         if !is_open(&inner, link) {
             return Err(NotEmitted::NotConnected);
@@ -260,7 +274,23 @@ impl Link {
         let Some(number) = watch.emit(content.item(id)).await else { return Err(NotEmitted::Unwatched) };
         let (answer, answered) = oneshot::channel();
         inner.emitting = Some(Emitting { id, watch: number, answer });
-        Ok(answered)
+        inner.answer = Some(Answer { id, answered });
+        Ok(id)
+    }
+
+    /// Rule 6: the answer of the emission of the id, made by the link of
+    /// the number, to wait for; once.
+    pub async fn emission(&self, link: u64, id: u64) -> Result<oneshot::Receiver<bool>, NotEmitted> {
+        let mut inner = self.inner.lock().await;
+        if inner.answer.as_ref().is_some_and(|answer| answer.id == id)
+            && let Some(answer) = inner.answer.take()
+        {
+            return Ok(answer.answered);
+        }
+        if !is_open(&inner, link) {
+            return Err(NotEmitted::NotConnected);
+        }
+        Err(NotEmitted::Unknown)
     }
 
     /// Rule 6: the agent's acknowledgement, by the watch of the number, of
@@ -346,9 +376,9 @@ mod tests {
         assert_eq!(deliveries.recv().await, Some(Delivery::Hello { link: number }));
         let id = link.deliver(by, &watch, chat).await.unwrap();
         link.outcome(number + 1, id, Outcome::Delivered, &watch).await;
-        link.outcome(number, id, Outcome::Joined, &watch).await;
+        link.outcome(number, id, Outcome::Finished, &watch).await;
         link.outcome(number, id, Outcome::Delivered, &watch).await;
-        assert_eq!(told(&mut items), vec![state(false, false, by), state(true, false, by), Item::Outcome { id, result: "joined".into() }]);
+        assert_eq!(told(&mut items), vec![state(false, false, by), state(true, false, by), Item::Outcome { id, result: "finished".into() }]);
     }
 
     #[tokio::test]
@@ -358,9 +388,9 @@ mod tests {
         let (first, _first) = link.open(&watch).await;
         link.ran(first, true, &watch).await;
         let id = link.deliver(by, &watch, chat).await.unwrap();
-        let emission = link.emit(first, text(), &watch).await.unwrap();
+        let emitted = link.emit(first, text(), &watch).await.unwrap();
         let (second, _second) = link.open(&watch).await;
-        assert_eq!(emission.await, Ok(false), "the emission fails with its link");
+        assert_eq!(link.emission(first, emitted).await.unwrap().await, Ok(false), "the emission fails with its link");
         // A late report, and a late end, of the link gone change nothing.
         link.ran(first, false, &watch).await;
         link.close(first, &watch).await;
@@ -401,12 +431,16 @@ mod tests {
         assert_eq!(link.emit(number, text(), &watch).await.unwrap_err(), NotEmitted::Unwatched, "no watch takes it");
         let (by, _items) = link.watch(&watch).await;
         assert_eq!(link.emit(number + 1, text(), &watch).await.unwrap_err(), NotEmitted::NotConnected);
-        let emission = link.emit(number, text(), &watch).await.unwrap();
+        let id = link.emit(number, text(), &watch).await.unwrap();
         assert_eq!(link.emit(number, text(), &watch).await.unwrap_err(), NotEmitted::Busy, "one at a time");
-        assert_eq!(link.emitted(by + 1, 2, true, &watch).await, Err(Stale::Watch));
+        assert_eq!(link.emitted(by + 1, id, true, &watch).await, Err(Stale::Watch));
         link.emitted(by, 7, true, &watch).await.unwrap();
-        link.emitted(by, 2, true, &watch).await.unwrap();
-        assert_eq!(emission.await, Ok(true));
+        link.emitted(by, id, true, &watch).await.unwrap();
+        // Answered before it is waited for, it is kept for its waiter.
+        assert_eq!(link.emission(number, id + 1).await.unwrap_err(), NotEmitted::Unknown);
+        assert_eq!(link.emission(number, id).await.unwrap().await, Ok(true));
+        assert_eq!(link.emission(number, id).await.unwrap_err(), NotEmitted::Unknown, "once");
+        assert!(link.emit(number, text(), &watch).await.is_ok(), "the next may go");
     }
 
     #[tokio::test]
@@ -414,13 +448,14 @@ mod tests {
         let (link, watch) = (Link::default(), Watch::default());
         let (number, _deliveries) = link.open(&watch).await;
         let (by, _items) = link.watch(&watch).await;
-        let emission = link.emit(number, text(), &watch).await.unwrap();
+        let id = link.emit(number, text(), &watch).await.unwrap();
+        let answered = link.emission(number, id).await.unwrap();
         let (_, _newer) = link.watch(&watch).await;
-        assert_eq!(emission.await, Ok(false), "a new watch fails it");
+        assert_eq!(answered.await, Ok(false), "a new watch fails it");
         let (by_again, _items) = link.watch(&watch).await;
         assert_ne!(by, by_again);
-        let emission = link.emit(number, text(), &watch).await.unwrap();
+        let id = link.emit(number, text(), &watch).await.unwrap();
         link.unwatch(by_again, &watch).await;
-        assert_eq!(emission.await, Ok(false), "its watch ending fails it");
+        assert_eq!(link.emission(number, id).await.unwrap().await, Ok(false), "its watch ending fails it");
     }
 }

@@ -21,7 +21,7 @@
 //!    server-sent events, its number first. While it is open, the
 //!    passport is connected.
 //! 5. `POST /api/passport/outcome`, `{"link":…,"id":…,"outcome":"delivered" |
-//!    "joined" | "not_delivered"}`; `POST /api/passport/decided`,
+//!    "finished" | "not_delivered"}`; `POST /api/passport/decided`,
 //!    `{"link":…,"key":…,"decisions":{…} | null}`; and `POST
 //!    /api/passport/run`, `{"link":…,"running":…}`: what the passport
 //!    reports. A report by a link not open, of a delivery or a decision
@@ -36,9 +36,12 @@
 //! 8. `POST /api/passport/emit`, `{"link":…,"item":{…}}`, the item one of
 //!    `tool_call`, `tool_result`, `text`, `image`, `audio`, `reasoning`,
 //!    `refusal`, written as a [`Content`]: handed to the agent, and
-//!    answered once it acknowledges it: `{}` where it was emitted, `502`
-//!    `not_emitted` where it was not, `502` `not_connected` where the link
-//!    is not the open one, `409` `busy` while another is outstanding.
+//!    answered at once, `{"id":…}`; `502` `not_emitted` where no watch
+//!    takes it, `502` `not_connected` where the link is not the open one,
+//!    `409` `busy` while another is outstanding. `POST
+//!    /api/passport/emission`, `{"link":…,"id":…}`: answered once the agent
+//!    acknowledges it, `{}` where it was emitted, `502` `not_emitted` where
+//!    it was not; once for each emission.
 //! 9. `POST /api/passport/whoami`: the agent's name, template, index and
 //!    a link to its log.
 
@@ -332,16 +335,35 @@ pub async fn emit(headers: HeaderMap, Json(body): Json<Emit>) -> Result<Json<Val
     {
         return Err(refused(StatusCode::BAD_REQUEST, "content", "`data` and `mime_type` are both required, and neither is empty"));
     }
-    let not_emitted = || refused(StatusCode::BAD_GATEWAY, "not_emitted", "the citizen's run did not emit it");
-    let answer = match LINK.emit(body.link, body.item, &WATCH).await {
-        Ok(answer) => answer,
-        Err(NotEmitted::NotConnected) => return Err(refused(StatusCode::BAD_GATEWAY, "not_connected", "the link is not the open one")),
-        Err(NotEmitted::Busy) => return Err(refused(StatusCode::CONFLICT, "busy", "another emission is outstanding")),
-        Err(NotEmitted::Unwatched) => return Err(not_emitted()),
-    };
-    match answer.await {
+    let id = LINK.emit(body.link, body.item, &WATCH).await.map_err(not_emitted)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// Rule 8: an emission refused.
+fn not_emitted(why: NotEmitted) -> Refusal {
+    match why {
+        NotEmitted::NotConnected => refused(StatusCode::BAD_GATEWAY, "not_connected", "the link is not the open one"),
+        NotEmitted::Busy => refused(StatusCode::CONFLICT, "busy", "another emission is outstanding"),
+        NotEmitted::Unwatched => refused(StatusCode::BAD_GATEWAY, "not_emitted", "the citizen's run did not emit it"),
+        NotEmitted::Unknown => refused(StatusCode::NOT_FOUND, "unknown", "no emission of that id is waited for"),
+    }
+}
+
+/// What `POST /api/passport/emission` takes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Emission {
+    link: u64,
+    id: u64,
+}
+
+/// `POST /api/passport/emission`: rule 8.
+pub async fn emission(headers: HeaderMap, Json(body): Json<Emission>) -> Result<Json<Value>, Refusal> {
+    passport(&headers)?;
+    let answered = LINK.emission(body.link, body.id).await.map_err(not_emitted)?;
+    match answered.await {
         Ok(true) => Ok(Json(json!({}))),
-        _ => Err(not_emitted()),
+        _ => Err(not_emitted(NotEmitted::Unwatched)),
     }
 }
 
