@@ -30,4 +30,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # The record of the citizens, in the consulate's own database.
 sqlx = { workspace = true }
-tokio = { workspace = true }
+# The runtime; the system's randomness, read for a name made.
+tokio = { workspace = true, features = ["fs", "io-util"] }

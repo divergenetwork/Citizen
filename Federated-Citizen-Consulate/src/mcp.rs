@@ -56,8 +56,10 @@ struct Create {
     /// civilization's record of it, as `diverge run civilizations list`
     /// shows it.
     civilization: CivilizationId,
-    /// The citizen's name there: an agent name not taken there.
-    name: String,
+    /// The citizen's name there, an agent name not taken there; or none,
+    /// for `federated-citizen-<civilization>-<random>`. A name taken there
+    /// is refused, never taken from the agent that has it.
+    name: Option<String>,
     /// Whether the citizen takes structured decisions, for the agent it is
     /// attached to here to answer.
     structured_decisions: bool,
@@ -96,7 +98,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<Create>(
             CREATE,
-            "Make a Federated Citizen on another civilization, under a name not taken there, and its passport here, attached to no agent yet. Give it to an agent with attach_citizen.",
+            "Make a Federated Citizen on another civilization, under a name not taken there (or none, for one made), and its passport here, attached to no agent yet. Give it to an agent with attach_citizen.",
         ),
         tool::<Citizen>(DELETE, "Delete a Federated Citizen: on its civilization first, then its passport here, from every agent that has it. A delete that stops part way is finished the next time the citizens are listed."),
         tool::<Attach>(ATTACH, "Give a Federated Citizen's passport to an agent here, taking it from every other agent first: a citizen is one agent's at a time. That agent is then the citizen."),
@@ -121,7 +123,7 @@ async fn call(name: &str, arguments: JsonObject) -> CallToolResult {
             CREATE => {
                 let Create { civilization, name, structured_decisions } = parameters(arguments)?;
                 let civilization = serde_json::to_value(civilization).ok().and_then(|id| id.as_str().map(str::to_string)).ok_or("the civilization is not one")?;
-                CONSULATE.create(&civilization, &name, structured_decisions).await
+                CONSULATE.create(&civilization, name.as_deref(), structured_decisions).await
             }
             DELETE => {
                 let Citizen { id } = parameters(arguments)?;

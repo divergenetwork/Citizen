@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::civilization;
-use crate::consulate::{Civilization, Holder};
+use crate::consulate::{Civilization, Found, Holder};
 
 /// The registry every image the consulate names is at.
 const REGISTRY: &str = "registry.diverge.network";
@@ -76,24 +76,24 @@ impl Civilization for Diverge {
         }
     }
 
-    async fn foreign_create(&self, civilization: &str, template: &str, name: &str) -> Result<(), String> {
+    async fn foreign_create(&self, civilization: &str, template: &str, name: &str) -> Result<bool, String> {
         let handle = civilization::handle().await?;
         let frame: agents::create::client::request::Frame = request(json!({ "template": template, "name": name, "relay": [civilization] }))?;
         match agents::create::client::execute::execute(&handle, &frame).await {
             Ok(frame) => match answer(&frame) {
-                Value::String(created) if created == "created" => Ok(()),
-                Value::String(in_use) if in_use == "in_use" => Err(format!("the name {name} is taken there")),
+                Value::String(created) if created == "created" => Ok(true),
+                Value::String(in_use) if in_use == "in_use" => Ok(false),
                 other => Err(unwanted(&other)),
             },
             Err(error) => Err(unreached(error).await),
         }
     }
 
-    async fn foreign_find(&self, civilization: &str, agent: Value) -> Result<Option<(String, u64)>, String> {
+    async fn foreign_find(&self, civilization: &str, agent: Value) -> Result<Option<Found>, String> {
         let handle = civilization::handle().await?;
         let frame: agents::get::client::request::Frame = request(json!({ "agent": agent, "relay": [civilization] }))?;
         match agents::get::client::execute::execute(&handle, &frame).await {
-            Ok(agents::get::server::response::Frame::Found(agents::list::server::response::Item::Agent(agent))) => Ok(Some((agent.template, agent.index))),
+            Ok(agents::get::server::response::Frame::Found(agents::list::server::response::Item::Agent(agent))) => Ok(Some(Found { template: agent.template, index: agent.index, name: agent.name })),
             // An agent deleted, or another civilization's: not a citizen there.
             Ok(agents::get::server::response::Frame::Found(_) | agents::get::server::response::Frame::NotFound) => Ok(None),
             Ok(other) => Err(unwanted(&answer(&other))),
@@ -183,6 +183,14 @@ impl Civilization for Diverge {
 
     async fn detach(&self, holder: &Holder, id: &str) -> Result<(), String> {
         edit(holder.agent.clone(), json!([{ "op": "remove", "path": format!("/tools/{id}") }]), true).await
+    }
+
+    async fn random(&self) -> Result<String, String> {
+        use tokio::io::AsyncReadExt as _;
+        let mut bytes = [0u8; 6];
+        let mut source = tokio::fs::File::open("/dev/urandom").await.map_err(|error| format!("the system's randomness could not be opened: {error}"))?;
+        source.read_exact(&mut bytes).await.map_err(|error| format!("the system's randomness could not be read: {error}"))?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 }
 

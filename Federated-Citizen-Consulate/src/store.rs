@@ -5,11 +5,12 @@
 //!
 //! The rules:
 //!
-//! 1. **A record** is a citizen: the civilization it is on, its name
-//!    there, its template and index there, whether it takes structured
-//!    decisions, and its passport here, once made.
-//! 2. **A civilization and a name are one citizen**: a second record of
-//!    the same two is refused.
+//! 1. **A record** is a citizen: the civilization it is on, its template
+//!    and index there, whether it takes structured decisions, and its
+//!    passport here, once made. Nothing is kept by name: a name can
+//!    change.
+//! 2. **A civilization, a template and an index are one citizen**: a
+//!    second record of the same three is refused.
 //! 3. **A record carries why it failed**, where its last step failed, and
 //!    whether it is being deleted, so a delete that did not finish is
 //!    finished later.
@@ -26,18 +27,17 @@ use tokio::sync::{Mutex, OnceCell};
 use crate::civilization;
 
 /// The table, made on first use.
-const CREATE: &str = "CREATE TABLE IF NOT EXISTS consulate_citizens (\
-    id bigserial PRIMARY KEY, \
-    civilization text NOT NULL, \
-    name text NOT NULL, \
-    foreign_template text NOT NULL, \
-    foreign_index bigint NOT NULL, \
-    structured_decisions boolean NOT NULL, \
-    passport text, \
-    status text, \
-    deleting boolean NOT NULL DEFAULT false, \
-    created timestamptz NOT NULL DEFAULT now(), \
-    UNIQUE (civilization, name))";
+const CREATE: &str = "CREATE TABLE IF NOT EXISTS consulate_citizens (
+    id bigserial PRIMARY KEY,
+    civilization text NOT NULL,
+    foreign_template text NOT NULL,
+    foreign_index bigint NOT NULL,
+    structured_decisions boolean NOT NULL,
+    passport text,
+    status text,
+    deleting boolean NOT NULL DEFAULT false,
+    created timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (civilization, foreign_template, foreign_index))";
 
 /// One citizen (rule 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +46,6 @@ pub struct Record {
     pub id: i64,
     /// The civilization it is on, by this civilization's record of it.
     pub civilization: String,
-    /// Its name there.
-    pub name: String,
     /// Its agent template there.
     pub foreign_template: String,
     /// Its index there.
@@ -63,10 +61,10 @@ pub struct Record {
 }
 
 /// A row, as read.
-type Row = (i64, String, String, String, i64, bool, Option<String>, Option<String>, bool);
+type Row = (i64, String, String, i64, bool, Option<String>, Option<String>, bool);
 
-fn record((id, civilization, name, foreign_template, foreign_index, structured_decisions, passport, status, deleting): Row) -> Record {
-    Record { id, civilization, name, foreign_template, foreign_index: foreign_index as u64, structured_decisions, passport, status, deleting }
+fn record((id, civilization, foreign_template, foreign_index, structured_decisions, passport, status, deleting): Row) -> Record {
+    Record { id, civilization, foreign_template, foreign_index: foreign_index as u64, structured_decisions, passport, status, deleting }
 }
 
 /// Why a record was not added.
@@ -122,7 +120,10 @@ impl Store {
     pub async fn all(&self) -> Result<Vec<Record>, String> {
         match self {
             Store::Postgres => {
-                let rows: Vec<Row> = sqlx::query_as("SELECT id, civilization, name, foreign_template, foreign_index, structured_decisions, passport, status, deleting FROM consulate_citizens ORDER BY id").fetch_all(pool().await?).await.map_err(failed)?;
+                let rows: Vec<Row> = sqlx::query_as("SELECT id, civilization, foreign_template, foreign_index, structured_decisions, passport, status, deleting FROM consulate_citizens ORDER BY id")
+                    .fetch_all(pool().await?)
+                    .await
+                    .map_err(failed)?;
                 Ok(rows.into_iter().map(record).collect())
             }
             Store::Memory(memory) => Ok(memory.lock().await.records.values().cloned().collect()),
@@ -133,16 +134,15 @@ impl Store {
     pub async fn get(&self, id: i64) -> Result<Option<Record>, String> {
         match self {
             Store::Postgres => {
-                let row: Option<Row> = sqlx::query_as("SELECT id, civilization, name, foreign_template, foreign_index, structured_decisions, passport, status, deleting FROM consulate_citizens WHERE id = $1").bind(id).fetch_optional(pool().await?).await.map_err(failed)?;
+                let row: Option<Row> = sqlx::query_as("SELECT id, civilization, foreign_template, foreign_index, structured_decisions, passport, status, deleting FROM consulate_citizens WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool().await?)
+                    .await
+                    .map_err(failed)?;
                 Ok(row.map(record))
             }
             Store::Memory(memory) => Ok(memory.lock().await.records.get(&id).cloned()),
         }
-    }
-
-    /// Whether a record of the civilization and the name is kept.
-    pub async fn named(&self, civilization: &str, name: &str) -> Result<bool, String> {
-        Ok(self.all().await?.iter().any(|record| record.civilization == civilization && record.name == name))
     }
 
     /// A new record of a citizen; its id. Its `id`, `passport`, `status`
@@ -151,9 +151,8 @@ impl Store {
         match self {
             Store::Postgres => {
                 let pool = pool().await.map_err(NotAdded::Failed)?;
-                let added: Result<(i64,), sqlx::Error> = sqlx::query_as("INSERT INTO consulate_citizens (civilization, name, foreign_template, foreign_index, structured_decisions) VALUES ($1, $2, $3, $4, $5) RETURNING id")
+                let added: Result<(i64,), sqlx::Error> = sqlx::query_as("INSERT INTO consulate_citizens (civilization, foreign_template, foreign_index, structured_decisions) VALUES ($1, $2, $3, $4) RETURNING id")
                     .bind(&new.civilization)
-                    .bind(&new.name)
                     .bind(&new.foreign_template)
                     .bind(new.foreign_index as i64)
                     .bind(new.structured_decisions)
@@ -167,7 +166,7 @@ impl Store {
             }
             Store::Memory(memory) => {
                 let mut memory = memory.lock().await;
-                if memory.records.values().any(|record| record.civilization == new.civilization && record.name == new.name) {
+                if memory.records.values().any(|record| record.civilization == new.civilization && record.foreign_template == new.foreign_template && record.foreign_index == new.foreign_index) {
                     return Err(NotAdded::Taken);
                 }
                 memory.last += 1;
@@ -241,17 +240,17 @@ impl Store {
 mod tests {
     use super::*;
 
-    fn citizen(civilization: &str, name: &str) -> Record {
-        Record { id: 0, civilization: civilization.into(), name: name.into(), foreign_template: "t".into(), foreign_index: 2, structured_decisions: true, passport: Some("ignored".into()), status: None, deleting: false }
+    fn citizen(civilization: &str, index: u64) -> Record {
+        Record { id: 0, civilization: civilization.into(), foreign_template: "t".into(), foreign_index: index, structured_decisions: true, passport: Some("ignored".into()), status: None, deleting: false }
     }
 
     #[tokio::test]
     async fn records_are_kept_and_let_go() {
         let store = Store::memory();
-        let id = store.add(&citizen("4fT9qZ", "ann")).await.unwrap();
+        let id = store.add(&citizen("4fT9qZ", 2)).await.unwrap();
         assert_eq!(store.get(id).await.unwrap().unwrap().passport, None, "its passport is its own");
-        assert_eq!(store.add(&citizen("4fT9qZ", "ann")).await, Err(NotAdded::Taken), "one citizen of a name on a civilization");
-        assert!(store.add(&citizen("other", "ann")).await.is_ok());
+        assert_eq!(store.add(&citizen("4fT9qZ", 2)).await, Err(NotAdded::Taken), "one record of a citizen");
+        assert!(store.add(&citizen("other", 2)).await.is_ok());
         store.set_passport(id, Some("p")).await.unwrap();
         store.set_status(id, Some("failed")).await.unwrap();
         store.set_deleting(id).await.unwrap();
@@ -259,7 +258,6 @@ mod tests {
         assert_eq!((record.passport.as_deref(), record.status.as_deref(), record.deleting), (Some("p"), Some("failed"), true));
         store.set_status(id, None).await.unwrap();
         assert_eq!(store.get(id).await.unwrap().unwrap().status, None);
-        assert!(store.named("4fT9qZ", "ann").await.unwrap());
         store.remove(id).await.unwrap();
         assert_eq!(store.get(id).await.unwrap(), None);
         assert_eq!(store.all().await.unwrap().len(), 1);

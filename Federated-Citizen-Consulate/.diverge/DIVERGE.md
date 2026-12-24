@@ -72,13 +72,14 @@ Your admin agent has these tools, named `consulate_<tool>`:
 | tool | what it does |
 |---|---|
 | `list_citizens` | brings the list up to date, then shows each citizen: its id, name and civilization, its status, and the agents here that have its passport |
-| `create_citizen` | makes a citizen on a civilization (by the id of this civilization's record of it), under a name not taken there, and its passport here, held by no agent yet. `structured_decisions` says whether it takes structured decisions |
+| `create_citizen` | makes a citizen on a civilization (by the id of this civilization's record of it), and its passport here, held by no agent yet. `name` is its name there; with none, it is named `federated-citizen-<civilization>-<random>`. A name another agent has there is refused, never taken from it. `structured_decisions` says whether it takes structured decisions |
 | `attach_citizen` | gives a citizen's passport to an agent here, by name, taking it from every other agent first. That agent is then the citizen |
 | `detach_citizen` | takes a citizen's passport from every agent here that has it |
 | `delete_citizen` | deletes the citizen on its civilization, then its passport here, from every agent that has it |
 
 **Bringing the list up to date** checks, for each citizen, that it is still on its civilization, and which
-agents here have its passport:
+agents here have its passport. A citizen is kept by its template and index there, not its name; the list
+shows each name as it is now:
 
 | status | means |
 |---|---|
@@ -113,6 +114,6 @@ the consulate. The citizens and their passports stay then, but this consulate no
 | `create_citizen` fails on its civilization, `forbidden` | this civilization's account may not create agents there | ask that civilization's administrator for the grants above |
 | a citizen `inactive` | its civilization is not reached now | check `diverge run civilizations list` |
 | a citizen `failed`, with why | a step was refused, or failed | the step is tried again when the list is next shown; fix what the why names |
-| `create_citizen` says the name is taken there | an agent of that name is on that civilization | choose another name |
+| `create_citizen` says the name is another agent's | an agent of that name is on that civilization | choose another name, or give none |
 
 Source: <https://github.com/divergenetwork/Citizen>
