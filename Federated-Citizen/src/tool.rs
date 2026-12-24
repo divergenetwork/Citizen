@@ -10,7 +10,11 @@
 //! 3. **A delivery** ([`deliver`], [`decide`]) hands the gateway what the
 //!    agent was sent, for its passport, and is answered at once with the
 //!    delivery's id: what became of it comes on the watch.
-//! 4. An answer that is not `200` is a refusal, with its status and its
+//! 4. **An acknowledgement** ([`emitted`]) tells the gateway whether an
+//!    emission was emitted.
+//! 5. Each of these names the watch it is made by, and the gateway refuses
+//!    one by a watch that is no longer open.
+//! 6. An answer that is not `200` is a refusal, with its status and its
 //!    JSON reason. A gateway that cannot be reached at all is a refusal
 //!    too, with why.
 
@@ -43,7 +47,7 @@ pub fn client() -> &'static Client {
 /// dialled again when a request finds it gone.
 static HANDLE: Mutex<Option<Handle>> = Mutex::const_new(None);
 
-/// Why a request was not answered `200` (rule 4).
+/// Why a request was not answered `200` (rule 6).
 #[derive(Debug)]
 pub enum Refused {
     /// The agent is not registered, so it has no gateway yet.
@@ -135,14 +139,23 @@ async fn id(mut answers: api::client::execute::ExecuteStream) -> Result<u64, Ref
     answer.get("id").and_then(Value::as_u64).ok_or_else(|| Refused::Unreached(format!("the gateway answered no delivery: {answer}")))
 }
 
-/// Rule 3: `messages` delivered to the passport; the delivery's id.
-pub async fn deliver(messages: &[Message]) -> Result<u64, Refused> {
-    id(post("/api/deliver", json!({ "messages": messages }).to_string().into_bytes()).await?).await
+/// Rules 3 and 5: `messages` delivered to the passport, by the watch of
+/// the number; the delivery's id.
+pub async fn deliver(watch: u64, messages: &[Message]) -> Result<u64, Refused> {
+    id(post("/api/deliver", json!({ "watch": watch, "messages": messages }).to_string().into_bytes()).await?).await
 }
 
-/// Rule 3: a structured decision delivered to the passport; the
-/// delivery's id. Its answer comes later, on the watch.
-pub async fn decide(decision: &Decision) -> Result<u64, Refused> {
-    let body = serde_json::to_vec(decision).map_err(|error| Refused::Unreached(error.to_string()))?;
-    id(post("/api/decide", body).await?).await
+/// Rules 3 and 5: a structured decision delivered to the passport, by the
+/// watch of the number; the delivery's id. Its answer comes later, on the
+/// watch.
+pub async fn decide(watch: u64, decision: &Decision) -> Result<u64, Refused> {
+    id(post("/api/decide", json!({ "watch": watch, "decision": decision }).to_string().into_bytes()).await?).await
+}
+
+/// Rules 4 and 5: the emission of the id, emitted or not, acknowledged by
+/// the watch of the number.
+pub async fn emitted(watch: u64, id: u64, emitted: bool) -> Result<(), Refused> {
+    let mut answers = post("/api/emitted", json!({ "watch": watch, "id": id, "emitted": emitted }).to_string().into_bytes()).await?;
+    whole(&mut answers).await;
+    Ok(())
 }

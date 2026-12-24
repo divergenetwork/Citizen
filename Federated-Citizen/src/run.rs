@@ -20,7 +20,9 @@
 //! 5. A run is `200`, server-sent events: a chat run's messages first, as
 //!    their user parts, each under its key, so each is credited to its
 //!    sender; a decision run's decision first; then what it is handed, in
-//!    order, until it ends.
+//!    order, until it ends. An emission is acknowledged in the step that
+//!    sends it on, so one the stream never sends is never acknowledged as
+//!    emitted ([`pump`](crate::pump)).
 //! 6. A comment goes out on the stream when it is quiet, so the
 //!    connection is never idle for long; the proxy reads only data.
 //! 7. An enqueue goes into the open run: its parts are put into it, then
@@ -53,7 +55,9 @@ type Refusal = (StatusCode, Json<Value>);
 fn unreached(refused: tool::Refused) -> Refusal {
     match refused {
         tool::Refused::Unregistered => (StatusCode::CONFLICT, Json(json!({ "kind": "unregistered", "error": "the agent is not registered" }))),
-        tool::Refused::Answered(_, reason) if reason.get("kind").and_then(Value::as_str) == Some("not_connected") => (StatusCode::BAD_GATEWAY, Json(reason)),
+        tool::Refused::Answered(_, reason) if matches!(reason.get("kind").and_then(Value::as_str), Some("not_connected" | "stale_watch")) => {
+            (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "not_connected", "error": "the citizen's passport is not connected" })))
+        }
         tool::Refused::Answered(status, reason) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "status": status, "reason": reason }))),
         tool::Refused::Unreached(why) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "reason": { "error": why } }))),
     }
@@ -96,10 +100,10 @@ fn asked(decision: &Decision) -> AgenticLoopChunk {
     AgenticLoopChunk::UserStructuredDecisions(UserStructuredDecisionsChunk { r#type: Default::default(), decision: decision.clone(), meta: None })
 }
 
-/// Rule 2: a delivery's id waited for; what became of it, a refusal
-/// where it did not reach the home agent.
-async fn reached(delivery: Result<u64, tool::Refused>) -> Result<Delivery, Refusal> {
-    let outcome = pump::outcome(delivery.map_err(unreached)?).await;
+/// Rule 2: a delivery's id waited for, in the generation it was made
+/// in; what became of it, a refusal where it did not reach the home agent.
+async fn reached(delivery: Result<u64, tool::Refused>, generation: u64) -> Result<Delivery, Refusal> {
+    let outcome = pump::outcome(delivery.map_err(unreached)?, generation).await;
     match outcome.failure() {
         Some(kind) => Err(failed(kind)),
         None => Ok(outcome),
@@ -119,6 +123,13 @@ fn stream(first: Vec<AgenticLoopChunk>, mut taken: Taken) -> Sse<impl Stream<Ite
                         yield event(chunk);
                     }
                 }
+                // Acknowledged in the step that sends it on: dropped
+                // before then, it is acknowledged as not emitted.
+                Handed::Emit(chunk, sent) => {
+                    let sent_on = event(&chunk);
+                    let _ = sent.send(());
+                    yield sent_on;
+                }
                 Handed::Fatal(chunk) => {
                     yield event(&chunk);
                     break;
@@ -136,7 +147,7 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
     match request {
         run::request::Request::Chat { messages } => {
             let taken = pump::chat().await.map_err(not_begun)?;
-            let delivery = reached(tool::deliver(&messages).await).await?;
+            let delivery = reached(tool::deliver(taken.watch(), &messages).await, taken.generation()).await?;
             pump::delivered(taken.number(), delivery).await;
             Ok(stream(parts(&messages), taken))
         }
@@ -145,7 +156,7 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
                 return Err(no_decisions());
             }
             let taken = pump::decision(decision.key.clone()).await.map_err(not_begun)?;
-            reached(tool::decide(&decision).await).await?;
+            reached(tool::decide(taken.watch(), &decision).await, taken.generation()).await?;
             Ok(stream(vec![asked(&decision)], taken))
         }
         run::request::Request::Autonomous => Ok(stream(Vec::new(), pump::own().await.map_err(not_begun)?)),
@@ -157,19 +168,15 @@ pub async fn enqueue(Json(request): Json<enqueue::request::Request>) -> Result<S
     let closed = || (StatusCode::CONFLICT, Json(json!({ "kind": "closed", "error": "no run is open" })));
     match request {
         enqueue::request::Request::Chat { messages } => {
-            if !pump::push(parts(&messages)).await {
-                return Err(closed());
-            }
-            reached(tool::deliver(&messages).await).await?;
+            let Some((generation, watch)) = pump::push(parts(&messages)).await else { return Err(closed()) };
+            reached(tool::deliver(watch, &messages).await, generation).await?;
         }
         enqueue::request::Request::StructuredDecisions(decision) => {
             if !register::structured_decisions() {
                 return Err(no_decisions());
             }
-            if !pump::add_decision(decision.key.clone(), asked(&decision)).await {
-                return Err(closed());
-            }
-            if let Err(refusal) = reached(tool::decide(&decision).await).await {
+            let Some((generation, watch)) = pump::add_decision(decision.key.clone(), asked(&decision)).await else { return Err(closed()) };
+            if let Err(refusal) = reached(tool::decide(watch, &decision).await, generation).await {
                 pump::drop_decision(&decision.key).await;
                 return Err(refusal);
             }
