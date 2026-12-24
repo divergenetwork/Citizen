@@ -28,6 +28,7 @@ COPY External-Citizen External-Citizen
 COPY External-Citizen-Gateway External-Citizen-Gateway
 COPY Federated-Citizen Federated-Citizen
 COPY Federated-Citizen-Gateway Federated-Citizen-Gateway
+COPY Federated-Citizen-Passport Federated-Citizen-Passport
 
 RUN cargo build --release --locked -p external-citizen
 

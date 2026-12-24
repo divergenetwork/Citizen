@@ -10,6 +10,9 @@ Nothing is built or signed on your own machine. You need write access to this re
 |---|---|---|
 | [`registry.diverge.network/diverge/external-citizen-gateway`](https://diverge.network/registry/diverge/external-citizen-gateway) | `External-Citizen-Gateway/Cargo.toml` | **release external-citizen-gateway** (`.github/workflows/release-external-citizen-gateway.yml`) |
 | [`registry.diverge.network/diverge/external-citizen`](https://diverge.network/registry/diverge/external-citizen) | `External-Citizen/Cargo.toml` | **release external-citizen** (`.github/workflows/release-external-citizen.yml`) |
+| [`registry.diverge.network/diverge/federated-citizen-gateway`](https://diverge.network/registry/diverge/federated-citizen-gateway) | `Federated-Citizen-Gateway/Cargo.toml` | **release federated-citizen-gateway** (`.github/workflows/release-federated-citizen-gateway.yml`) |
+| [`registry.diverge.network/diverge/federated-citizen`](https://diverge.network/registry/diverge/federated-citizen) | `Federated-Citizen/Cargo.toml` | **release federated-citizen** (`.github/workflows/release-federated-citizen.yml`) |
+| [`registry.diverge.network/diverge/federated-citizen-passport`](https://diverge.network/registry/diverge/federated-citizen-passport) | `Federated-Citizen-Passport/Cargo.toml` | **release federated-citizen-passport** (`.github/workflows/release-federated-citizen-passport.yml`) |
 
 Some images name another by its digest, so they are released in order: see [Pinned digests](#pinned-digests).
 
@@ -28,6 +31,9 @@ On GitHub: **Actions**, the image's workflow, **Run workflow**, on `main`. Or, w
 ```bash
 gh workflow run release-external-citizen-gateway.yml --ref main
 gh workflow run release-external-citizen.yml --ref main
+gh workflow run release-federated-citizen-gateway.yml --ref main
+gh workflow run release-federated-citizen.yml --ref main
+gh workflow run release-federated-citizen-passport.yml --ref main
 ```
 
 A release is of the commit it is run on: push first. When it finishes, the registry has the image under its version:
@@ -57,6 +63,14 @@ The agent `external-citizen` declares its gateway by the gateway's digest.
 Its digest is written in:
 
 - `GATEWAY_DIGEST`, in `External-Citizen/src/register.rs`
+
+### `federated-citizen-gateway`, then `federated-citizen`
+
+The agent `federated-citizen` declares its gateway by the gateway's digest.
+
+Its digest is written in:
+
+- `GATEWAY_DIGEST`, in `Federated-Citizen/src/register.rs`
 
 ## When a release fails
 

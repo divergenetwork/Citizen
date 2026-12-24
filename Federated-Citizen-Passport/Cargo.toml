@@ -1,0 +1,31 @@
+# The image `federated-citizen-passport`: the tool a home agent is a
+# Federated Citizen of another civilization through.
+[package]
+name = "federated-citizen-passport"
+publish = false
+# The image's version: what a release tags it with.
+version = "1.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "federated-citizen-passport"
+path = "src/main.rs"
+
+[dependencies]
+# The container's contract with the proxy beside it, and the civilization's
+# requests: its own, and those relayed to the citizen's civilization.
+diverge-sdk = { workspace = true }
+# The program's door: an HTTP server on the loopback the proxy dials.
+axum = { workspace = true }
+# The gateway's answers, as streams.
+futures-util = { workspace = true }
+# The MCP server the home agent uses the citizen through.
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+# `--schema` states the arguments'; the passport's own tools state theirs.
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

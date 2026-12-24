@@ -773,6 +773,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "federated-citizen-passport"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "diverge-sdk",
+ "futures-util",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
