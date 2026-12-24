@@ -93,9 +93,8 @@ impl Civilization for Diverge {
         let handle = civilization::handle().await?;
         let frame: agents::get::client::request::Frame = request(json!({ "agent": agent, "relay": [civilization] }))?;
         match agents::get::client::execute::execute(&handle, &frame).await {
-            Ok(agents::get::server::response::Frame::Found(agents::list::server::response::Item::Agent(agent))) => Ok(Some(Found { template: agent.template, index: agent.index, name: agent.name })),
-            // An agent deleted, or another civilization's: not a citizen there.
-            Ok(agents::get::server::response::Frame::Found(_) | agents::get::server::response::Frame::NotFound) => Ok(None),
+            Ok(agents::get::server::response::Frame::Found(agent)) => Ok(Some(Found { template: agent.template, index: agent.index, name: agent.name })),
+            Ok(agents::get::server::response::Frame::NotFound) => Ok(None),
             Ok(other) => Err(unwanted(&answer(&other))),
             Err(error) => Err(unreached(error).await),
         }

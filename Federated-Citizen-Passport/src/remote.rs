@@ -43,7 +43,7 @@ pub async fn gateway() -> Result<reference::Tool, String> {
     let handle = civilization::handle().await?;
     let request = agents::get::client::request::Frame { agent: citizen()?, relay: Some(relay()?) };
     match agents::get::client::execute::execute(&handle, &request).await {
-        Ok(agents::get::server::response::Frame::Found(agents::list::server::response::Item::Agent(agent))) => {
+        Ok(agents::get::server::response::Frame::Found(agent)) => {
             let template = agent.dependencies.first().cloned().ok_or("the citizen declares no gateway")?;
             Ok(reference::Tool { template, owner: reference::Owner::Agent(citizen()?) })
         }

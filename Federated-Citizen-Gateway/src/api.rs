@@ -399,7 +399,7 @@ pub async fn whoami() -> Result<Json<Value>, Refusal> {
     let handle = civilization::handle().await.map_err(unreached)?;
     let request = agents::get::client::request::Frame { agent: own, relay: None };
     let agent = match agents::get::client::execute::execute(&handle, &request).await {
-        Ok(agents::get::server::response::Frame::Found(agents::list::server::response::Item::Agent(agent))) => agent,
+        Ok(agents::get::server::response::Frame::Found(agent)) => agent,
         Ok(other) => return Err(unreached(format!("the civilization answered {}", serde_json::to_string(&other).unwrap_or_default()))),
         Err(error) => {
             civilization::forget().await;

@@ -157,7 +157,7 @@ async fn name() -> String {
     let Ok(handle) = civilization::handle().await else { return fallback };
     let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
     match agents::get::client::execute::execute(&handle, &request).await {
-        Ok(agents::get::server::response::Frame::Found(item)) => item.agent().and_then(|agent| agent.name.clone()).unwrap_or(fallback),
+        Ok(agents::get::server::response::Frame::Found(agent)) => agent.name.unwrap_or(fallback),
         _ => fallback,
     }
 }

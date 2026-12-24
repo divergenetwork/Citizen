@@ -749,9 +749,9 @@ async fn notified(gateway: &reference::Tool, data: &str) {
 }
 
 /// The agent, as a message names it.
-fn agent() -> Result<message::client::request::Recipient, String> {
+fn agent() -> Result<reference::Agent, String> {
     let registered = register::registered().ok_or("the passport is not registered")?;
-    Ok(message::client::request::Recipient::Here(registered.agent.reference()))
+    Ok(registered.agent.reference())
 }
 
 /// Rule 4: one message, between the civilization's tags.
@@ -799,7 +799,7 @@ async fn deliver(session: u64, delivery: Delivery) {
 /// where it was not sent.
 async fn sent(message: message::client::request::Message) -> Option<message::server::response::Frame> {
     let handle = civilization::handle().await.ok()?;
-    let request = message::client::request::Frame { agent: agent().ok()?, account: None, message, watch: None, relay: None };
+    let request = message::client::request::Frame { agent: agent().ok()?, message, watch: None, relay: None };
     match message::client::execute::execute(&handle, &request).await {
         Ok(frame) => Some(frame),
         Err(_) => {

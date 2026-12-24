@@ -5,7 +5,7 @@ name = "external-citizen"
 publish = false
 # The image's version: what a release tags it with. The two images are
 # released apart, so each has its own.
-version = "1.0.5"
+version = "1.0.6"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
