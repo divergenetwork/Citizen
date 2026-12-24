@@ -21,8 +21,9 @@
 //!    server-sent events, its number first. While it is open, the
 //!    passport is connected.
 //! 5. `POST /api/passport/outcome`, `{"link":…,"id":…,"outcome":"accepted" |
-//!    "not_delivered"}`; `POST /api/passport/placed`,
-//!    `{"link":…,"id":…,"going":…}`; `POST /api/passport/decided`,
+//!    "not_delivered"}`; `POST /api/passport/echoed`,
+//!    `{"link":…,"id":…,"going":…}`; `POST /api/passport/dropped`,
+//!    `{"link":…,"id":…}`; `POST /api/passport/decided`,
 //!    `{"link":…,"key":…,"decisions":{…} | null}`; and `POST
 //!    /api/passport/run`, `{"link":…,"running":…}`: what the passport
 //!    reports. A report by a link not open, of a delivery or a decision
@@ -223,19 +224,34 @@ pub async fn outcome(headers: HeaderMap, Json(body): Json<Answered>) -> Result<J
     Ok(Json(json!({})))
 }
 
-/// What `POST /api/passport/placed` takes.
+/// What `POST /api/passport/echoed` takes.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Placed {
+pub struct Echoed {
     link: u64,
     id: u64,
     going: bool,
 }
 
-/// `POST /api/passport/placed`: rule 4.
-pub async fn placed(headers: HeaderMap, Json(body): Json<Placed>) -> Result<Json<Value>, Refusal> {
+/// `POST /api/passport/echoed`: rule 4.
+pub async fn echoed(headers: HeaderMap, Json(body): Json<Echoed>) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
-    LINK.placed(body.link, body.id, body.going, &WATCH).await;
+    LINK.echoed(body.link, body.id, body.going, &WATCH).await;
+    Ok(Json(json!({})))
+}
+
+/// What `POST /api/passport/dropped` takes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dropped {
+    link: u64,
+    id: u64,
+}
+
+/// `POST /api/passport/dropped`: rule 4.
+pub async fn dropped(headers: HeaderMap, Json(body): Json<Dropped>) -> Result<Json<Value>, Refusal> {
+    passport(&headers)?;
+    LINK.dropped(body.link, body.id, &WATCH).await;
     Ok(Json(json!({})))
 }
 

@@ -80,9 +80,11 @@ pub enum Item {
     /// What became of the delivery of the id: `accepted`, `not_carried` or
     /// `not_delivered` ([`link`](crate::link)).
     Outcome { id: u64, result: String },
-    /// Where the accepted chat of the id was placed: whether the home
-    /// agent's run it is in is still going.
-    Placed { id: u64, going: bool },
+    /// The accepted delivery of the id landed in the home agent's log:
+    /// whether the run it landed in is still going.
+    Echoed { id: u64, going: bool },
+    /// The accepted delivery of the id will never land.
+    Dropped { id: u64 },
     /// The home agent's answer to the structured decision of the key: its
     /// decisions, as a run's response chunk writes them; or none, where
     /// its run ended without one.

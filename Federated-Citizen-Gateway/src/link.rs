@@ -11,7 +11,7 @@
 //!    and a report by any link but the open one is ignored.
 //! 3. **What is known of the home agent is the open link's alone**:
 //!    `{connected, home}`, the deliveries waiting for their outcome, the
-//!    chats accepted and waiting to be placed, the structured decisions
+//!    deliveries accepted and waiting to land, the structured decisions
 //!    waiting for their answer, and the emission waiting for the agent. A link that ends, or is replaced, takes all
 //!    of it with it: the state is `{false, false}`, each delivery still
 //!    waiting is `not_carried`, each decision waiting is forgotten, and
@@ -33,7 +33,7 @@
 //!    was handed to ends or is replaced, or the link ends. At most one is
 //!    outstanding; another meanwhile is refused.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
 use diverge_sdk::shared::containers::structured_decisions::Decision;
@@ -129,11 +129,10 @@ struct Inner {
     emissions: u64,
     /// Rule 3: whether the home agent is in a run, as the open link says.
     home: bool,
-    /// Rule 3: the deliveries waiting for their outcome, and whether each
-    /// is a chat.
-    waiting: HashMap<u64, bool>,
-    /// Rule 3: the chats accepted and waiting to be placed.
-    placing: HashSet<u64>,
+    /// Rule 3: the deliveries waiting for their outcome.
+    waiting: HashSet<u64>,
+    /// Rule 3: the deliveries accepted and waiting to land.
+    echoing: HashSet<u64>,
     /// Rule 3: the structured decisions waiting for their answer, by key.
     deciding: HashSet<String>,
     /// Rule 6.
@@ -175,9 +174,9 @@ async fn forgotten(inner: &mut Inner, watch: &Watch) {
     inner.open = None;
     inner.home = false;
     inner.deciding.clear();
-    inner.placing.clear();
+    inner.echoing.clear();
     inner.fail_emission(|_| true);
-    let mut waiting: Vec<u64> = inner.waiting.drain().map(|(id, _)| id).collect();
+    let mut waiting: Vec<u64> = inner.waiting.drain().collect();
     waiting.sort_unstable();
     for id in waiting {
         watch.emit(Item::Outcome { id, result: "not_carried".to_string() }).await;
@@ -252,7 +251,7 @@ impl Link {
         if sender.send(delivery).is_err() {
             return Err(Stale::NotConnected);
         }
-        inner.waiting.insert(id, key.is_none());
+        inner.waiting.insert(id);
         if let Some(key) = key {
             inner.deciding.insert(key);
         }
@@ -314,19 +313,31 @@ impl Link {
         if !is_open(&inner, link) {
             return;
         }
-        let Some(chat) = inner.waiting.remove(&id) else { return };
-        if chat && outcome == Outcome::Accepted {
-            inner.placing.insert(id);
+        if !inner.waiting.remove(&id) {
+            return;
+        }
+        if outcome == Outcome::Accepted {
+            inner.echoing.insert(id);
         }
         watch.emit(Item::Outcome { id, result: outcome.result().to_string() }).await;
     }
 
-    /// Rules 2 and 4: the passport's report of where an accepted chat was
-    /// placed: whether the home agent's run it is in is still going.
-    pub async fn placed(&self, link: u64, id: u64, going: bool, watch: &Watch) {
+    /// Rules 2 and 4: the passport's report that an accepted delivery
+    /// landed in the home agent's log, and whether the run it landed in is
+    /// still going.
+    pub async fn echoed(&self, link: u64, id: u64, going: bool, watch: &Watch) {
         let mut inner = self.inner.lock().await;
-        if is_open(&inner, link) && inner.placing.remove(&id) {
-            watch.emit(Item::Placed { id, going }).await;
+        if is_open(&inner, link) && inner.echoing.remove(&id) {
+            watch.emit(Item::Echoed { id, going }).await;
+        }
+    }
+
+    /// Rules 2 and 4: the passport's report that an accepted delivery will
+    /// never land: the home agent's program is gone with it.
+    pub async fn dropped(&self, link: u64, id: u64, watch: &Watch) {
+        let mut inner = self.inner.lock().await;
+        if is_open(&inner, link) && inner.echoing.remove(&id) {
+            watch.emit(Item::Dropped { id }).await;
         }
     }
 
@@ -390,17 +401,23 @@ mod tests {
         assert_eq!(deliveries.recv().await, Some(Delivery::Hello { link: number }));
         let id = link.deliver(by, &watch, chat).await.unwrap();
         link.outcome(number + 1, id, Outcome::Accepted, &watch).await;
-        link.placed(number, id, true, &watch).await;
+        link.echoed(number, id, true, &watch).await;
         link.outcome(number, id, Outcome::Accepted, &watch).await;
         link.outcome(number, id, Outcome::NotDelivered, &watch).await;
-        link.placed(number + 1, id, true, &watch).await;
-        link.placed(number, id, false, &watch).await;
-        link.placed(number, id, true, &watch).await;
+        link.echoed(number + 1, id, true, &watch).await;
+        link.echoed(number, id, false, &watch).await;
+        link.echoed(number, id, true, &watch).await;
+        link.dropped(number, id, &watch).await;
         assert_eq!(
             told(&mut items),
-            vec![state(false, false, by), state(true, false, by), Item::Outcome { id, result: "accepted".into() }, Item::Placed { id, going: false }],
-            "placed only once accepted, once, and by the open link"
+            vec![state(false, false, by), state(true, false, by), Item::Outcome { id, result: "accepted".into() }, Item::Echoed { id, going: false }],
+            "landed only once accepted, once, and by the open link"
         );
+        let decision = Decision { key: "k".into(), content: Vec::new(), questions: Vec::new() };
+        let id = link.deliver(by, &watch, |id| Delivery::Decision { id, decision }).await.unwrap();
+        link.outcome(number, id, Outcome::Accepted, &watch).await;
+        link.dropped(number, id, &watch).await;
+        assert_eq!(told(&mut items), vec![Item::Outcome { id, result: "accepted".into() }, Item::Dropped { id }], "a decision lands, or is dropped, as a chat does");
     }
 
     #[tokio::test]
