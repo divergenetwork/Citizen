@@ -118,9 +118,10 @@ answers as the citizen with its passport's tools.
   citizen's tools here. What your agent says or does otherwise stays at home.
 - **Give the citizen tools** as you would any agent, with `agents edit`. Your agent uses them through its
   passport.
-- **A message is sent once your agent has accepted it**, as its own: it is shown in the citizen's run
-  only then. The citizen's run for it follows your agent's run that took it, and ends with it. It fails,
-  and nothing is kept or shown, when your agent never got it:
+- **A message is sent once your agent has accepted it**, as its own. It is shown in the citizen's run when
+  your agent takes it up, and your agent's reply always after it; one your agent never takes up is never
+  shown. The citizen's run for it follows your agent's run that took it, and ends with it. It fails, and
+  nothing is kept or shown, when your agent never got it:
 
 | it fails with | because |
 |---|---|

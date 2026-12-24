@@ -30,16 +30,19 @@
 //!    passport's `structured_decisions` is `false`. It is `accepted` once
 //!    the agent's program has it, and `not_delivered` otherwise.
 //! 5. **Where it landed is read in the log**, by its echo, the messages
-//!    this passport sent landing in the order they were accepted. A chat
-//!    is then `placed`: whether the agent's run it landed in is still
-//!    going. A decision's answer is the agent's, or none where its run
-//!    ended without one ([`answered`]); it is not kept in step with the
-//!    runs. Nothing of a delivery is told before its acceptance.
+//!    this passport sent landing in the order they were accepted. Each is
+//!    then `echoed`, with whether the agent's run it landed in is still
+//!    going, or `dropped` where the agent's program is gone with it. A
+//!    decision's answer is the agent's, or none where its run ended
+//!    without one ([`answered`]); it is not kept in step with the runs.
+//!    Nothing of a delivery is told before its acceptance, and the citizen
+//!    is told nothing of the agent's but its own deliveries' ids.
 //! 6. **What the agent does as the citizen is emitted in lockstep**
 //!    ([`emit`]): once the log has been read as far as it stood when the
-//!    agent did it, so its run's beginning is told first, it is one step
-//!    of the queue, answered only once the citizen's run has emitted it,
-//!    or has not.
+//!    agent did it, so its run's beginning, and the landing of what it
+//!    answers, are told first, and no landing waits for its acceptance's
+//!    answer, it is one step of the queue, answered only once the
+//!    citizen's run has emitted it, or has not.
 //! 7. **On connecting**, the citizen's tools and resources are listed, and
 //!    the agent is told the lists changed; on disconnecting, it is told
 //!    again: the citizen's tools are gone from them. The citizen's own
@@ -151,9 +154,11 @@ pub enum Report {
     Run(bool),
     /// What became of a delivery.
     Outcome { id: u64, outcome: &'static str },
-    /// Where an accepted chat landed: whether the agent's run it is in is
-    /// still going.
-    Placed { id: u64, going: bool },
+    /// An accepted delivery landed: whether the agent's run it landed in
+    /// is still going.
+    Echoed { id: u64, going: bool },
+    /// An accepted delivery will never land.
+    Dropped { id: u64 },
     /// The agent's answer to a decision, or none.
     Decided { key: String, decisions: Option<Value> },
 }
@@ -164,7 +169,8 @@ impl Report {
         match self {
             Report::Run(running) => ("/api/passport/run", json!({ "link": link, "running": running })),
             Report::Outcome { id, outcome } => ("/api/passport/outcome", json!({ "link": link, "id": id, "outcome": outcome })),
-            Report::Placed { id, going } => ("/api/passport/placed", json!({ "link": link, "id": id, "going": going })),
+            Report::Echoed { id, going } => ("/api/passport/echoed", json!({ "link": link, "id": id, "going": going })),
+            Report::Dropped { id } => ("/api/passport/dropped", json!({ "link": link, "id": id })),
             Report::Decided { key, decisions } => ("/api/passport/decided", json!({ "link": link, "key": key, "decisions": decisions })),
         }
     }
@@ -228,6 +234,8 @@ pub struct Book {
     current: Option<u64>,
     /// The last log entry read for what it says of the messages sent.
     through: Option<u64>,
+    /// Rule 6: whether a landing waits for its acceptance's answer.
+    waiting: watch::Sender<bool>,
 }
 
 impl Book {
@@ -241,10 +249,16 @@ impl Book {
         }
     }
 
+    /// Rule 6: whether a landing waits for its acceptance's answer, told.
+    fn publish(&self) {
+        self.waiting.send_replace(self.early.is_some());
+    }
+
     /// The delivery `sent` is on its way.
     fn sending(&mut self, sent: Sent) {
         self.sent = Some(sent);
         self.early = None;
+        self.publish();
     }
 
     /// The delivery on its way was accepted, or not.
@@ -252,6 +266,7 @@ impl Book {
         let Some(sent) = self.sent.take() else { return };
         self.report(sent.session, Report::Outcome { id: sent.id, outcome: if accepted { "accepted" } else { "not_delivered" } });
         let early = self.early.take();
+        self.publish();
         if !accepted {
             return;
         }
@@ -268,16 +283,22 @@ impl Book {
             self.landed(sent, early);
         } else if self.sent.is_some() && self.early.is_none() {
             self.early = Some(early);
+            self.publish();
         }
     }
 
     /// The delivery `sent` landed as `early` says.
     fn landed(&mut self, sent: Sent, early: Early) {
+        let echoed = Report::Echoed { id: sent.id, going: self.current == Some(early.run) };
         match (&sent.kind, early.echo) {
-            (Kind::Chat, Echo::Chat) => self.report(sent.session, Report::Placed { id: sent.id, going: self.current == Some(early.run) }),
+            (Kind::Chat, Echo::Chat) => self.report(sent.session, echoed),
             (Kind::Decision(key), Echo::Decision(id)) => match early.answer {
-                Some(decisions) => self.report(sent.session, Report::Decided { key: key.clone(), decisions: decisions.as_ref().map(answered) }),
+                Some(decisions) => {
+                    self.report(sent.session, echoed);
+                    self.report(sent.session, Report::Decided { key: key.clone(), decisions: decisions.as_ref().map(answered) });
+                }
                 None => {
+                    self.report(sent.session, echoed);
                     self.deciding.insert(id, sent);
                 }
             },
@@ -319,9 +340,9 @@ impl Book {
     fn gone(&mut self) {
         self.ended();
         for sent in std::mem::take(&mut self.accepted) {
-            match sent.kind {
-                Kind::Chat => self.report(sent.session, Report::Placed { id: sent.id, going: false }),
-                Kind::Decision(key) => self.report(sent.session, Report::Decided { key, decisions: None }),
+            self.report(sent.session, Report::Dropped { id: sent.id });
+            if let Kind::Decision(key) = sent.kind {
+                self.report(sent.session, Report::Decided { key, decisions: None });
             }
         }
     }
@@ -686,6 +707,11 @@ pub async fn emit(item: Value) -> Result<(), String> {
         let latest = latest(None).await?;
         let mut read = connection.read.clone();
         read.wait_for(|read| read.reached(latest)).await.map_err(|_| LOST.to_string())?;
+        // A landing read before its acceptance's answer is told once that
+        // answer comes, which the agent has already given: waited for, so
+        // what answers the message comes after it.
+        let mut waiting = book().await.waiting.subscribe();
+        let _ = waiting.wait_for(|waiting| !*waiting).await;
         let (answer, answered) = oneshot::channel();
         connection.steps.send(Step::Emit(item, answer)).map_err(|_| LOST.to_string())?;
         answered.await.map_err(|_| LOST.to_string())?
@@ -848,7 +874,7 @@ mod tests {
         book.sending(chat(1));
         book.answered(true);
         book.read(Some(10), &landed(Echo::Chat, 3));
-        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 1, outcome: "accepted" }, Report::Placed { id: 1, going: true }]);
+        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 1, outcome: "accepted" }, Report::Echoed { id: 1, going: true }]);
     }
 
     #[test]
@@ -861,7 +887,7 @@ mod tests {
         // The run it landed in ends before the acceptance is known.
         book.current = None;
         book.answered(true);
-        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 4, outcome: "accepted" }, Report::Placed { id: 4, going: false }]);
+        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 4, outcome: "accepted" }, Report::Echoed { id: 4, going: false }]);
     }
 
     #[test]
@@ -876,9 +902,9 @@ mod tests {
         reported(&mut steps);
         book.read(Some(6), &landed(Echo::Chat, 1));
         book.read(Some(6), &landed(Echo::Chat, 1));
-        assert_eq!(reported(&mut steps), vec![Report::Placed { id: 1, going: true }], "an entry is read once");
+        assert_eq!(reported(&mut steps), vec![Report::Echoed { id: 1, going: true }], "an entry is read once");
         book.read(Some(7), &landed(Echo::Chat, 1));
-        assert_eq!(reported(&mut steps), vec![Report::Placed { id: 2, going: true }]);
+        assert_eq!(reported(&mut steps), vec![Report::Echoed { id: 2, going: true }]);
     }
 
     #[test]
@@ -891,14 +917,29 @@ mod tests {
         book.read(Some(3), &[Told::Answer { id: 7, decisions: Some(json!({ "q": { "choice": "a", "probabilities": { "a": "1" } } })) }]);
         assert_eq!(
             reported(&mut steps),
-            vec![Report::Outcome { id: 1, outcome: "accepted" }, Report::Decided { key: "k".into(), decisions: Some(json!({ "q": { "probabilities": { "a": "1" } } })) }]
+            vec![
+                Report::Outcome { id: 1, outcome: "accepted" },
+                Report::Echoed { id: 1, going: false },
+                Report::Decided { key: "k".into(), decisions: Some(json!({ "q": { "probabilities": { "a": "1" } } })) }
+            ],
+            "echoed before it is answered"
         );
         book.sending(Sent { session: 1, id: 2, kind: Kind::Decision("j".into()) });
         // Landed, and its run ended, before its acceptance was known.
         book.read(Some(4), &landed(Echo::Decision(9), 2));
         book.read(Some(5), &[Told::End]);
         book.answered(true);
-        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 2, outcome: "accepted" }, Report::Decided { key: "j".into(), decisions: None }]);
+        assert_eq!(reported(&mut steps), vec![Report::Outcome { id: 2, outcome: "accepted" }, Report::Echoed { id: 2, going: false }, Report::Decided { key: "j".into(), decisions: None }]);
+    }
+
+    #[tokio::test]
+    async fn a_landing_waiting_for_its_acceptance_holds_emissions_until_answered() {
+        let (mut book, _steps) = booked();
+        book.sending(chat(1));
+        book.read(Some(1), &landed(Echo::Chat, 1));
+        assert!(*book.waiting.borrow(), "an emission waits");
+        book.answered(true);
+        assert!(!*book.waiting.borrow(), "and goes once it is answered");
     }
 
     #[test]
@@ -910,7 +951,7 @@ mod tests {
         book.answered(true);
         reported(&mut steps);
         book.read(Some(1), &[Told::End, Told::Gone]);
-        assert_eq!(reported(&mut steps), vec![Report::Placed { id: 1, going: false }, Report::Decided { key: "k".into(), decisions: None }]);
+        assert_eq!(reported(&mut steps), vec![Report::Dropped { id: 1 }, Report::Dropped { id: 2 }, Report::Decided { key: "k".into(), decisions: None }]);
     }
 
     #[test]
@@ -941,7 +982,8 @@ mod tests {
     fn reports_carry_their_link() {
         assert_eq!(Report::Run(true).written(4), ("/api/passport/run", json!({ "link": 4, "running": true })));
         assert_eq!(Report::Outcome { id: 2, outcome: "accepted" }.written(4).1, json!({ "link": 4, "id": 2, "outcome": "accepted" }));
-        assert_eq!(Report::Placed { id: 2, going: true }.written(4), ("/api/passport/placed", json!({ "link": 4, "id": 2, "going": true })));
+        assert_eq!(Report::Echoed { id: 2, going: true }.written(4), ("/api/passport/echoed", json!({ "link": 4, "id": 2, "going": true })));
+        assert_eq!(Report::Dropped { id: 2 }.written(4), ("/api/passport/dropped", json!({ "link": 4, "id": 2 })));
     }
 
     #[test]
