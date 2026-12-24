@@ -15,12 +15,12 @@ use crate::consulate::{Civilization, Found, Holder};
 const REGISTRY: &str = "registry.diverge.network";
 
 /// The `federated-citizen` image a citizen is made of: the digest of its
-/// release, set before the consulate is released. None is released yet.
-const CITIZEN_DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+/// release, set before the consulate is released. Version 1.0.0.
+const CITIZEN_DIGEST: &str = "sha256:b5fcba28a49a9119629bd1e17909d51c7c612a238844c170f7fbc413d1fdacb2";
 
 /// The `federated-citizen-passport` image a passport is made of, as
-/// [`CITIZEN_DIGEST`].
-const PASSPORT_DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+/// [`CITIZEN_DIGEST`]. Version 1.0.0.
+const PASSPORT_DIGEST: &str = "sha256:4a18e3010335e59698a66d8ec1a4a96e2fbe8cebe3c6c6a3f82d3a37d19afee8";
 
 /// The civilization, through the proxy beside the program.
 pub struct Diverge;
