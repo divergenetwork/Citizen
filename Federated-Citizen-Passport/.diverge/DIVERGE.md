@@ -134,6 +134,11 @@ these tools, named `citizen-<id>_<tool>`:
   citizen's.
 - **Only what your agent sends with these tools, and its calls of the citizen's tools, are seen there.**
   Nothing else your agent says or does leaves this civilization.
+- **A send answers only once it shows in the citizen's run there.** One that fails does not show
+  there. The one exception is a connection lost at that very moment: the send may already show, in a
+  run of the citizen's that then ends with an error.
+- **A call of the citizen's tools shows there first, then its result.** If the call cannot be shown,
+  the tool is not called. If its result cannot be shown, your agent's call fails, though the tool ran.
 - **While the passport is not connected**, the citizen's tools are not listed, `whoami` and the sends
   answer that it is not connected, and messages sent to the citizen fail there. A call made through it
   when the connection is lost is answered at once that it was lost. Your agent is not stopped by it:

@@ -5,10 +5,15 @@
 //!
 //! 1. **The passport's own tools are always there**: `whoami`, and the
 //!    sends, which are what the citizen says. While the passport is not
-//!    connected, each answers that it is not.
+//!    connected, each answers that it is not. A send answers only once the
+//!    citizen's run has emitted it, and fails where it has not
+//!    ([`link::emit`]).
 //! 2. **The citizen's tools and resources are there while the passport is
 //!    connected**, and calling or reading one is the citizen's own call,
-//!    told to its run. The agent is told whenever the lists change.
+//!    emitted in its run as the call, then its result. Where the call
+//!    cannot be emitted, the tool is not called; where its result cannot
+//!    be, the call fails, though the tool ran. The agent is told whenever
+//!    the lists change.
 //! 3. An answer the citizen's civilization gives is the agent's to read: a
 //!    tool's error is its error result.
 //! 4. **A request ends with the link it is made over**: one waiting when
@@ -17,7 +22,7 @@
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult, JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, EmbeddedResource, Implementation, InitializeRequestParams, InitializeResult, JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities, ServerConfig, SubscriptionFilter, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, SubscriptionContext};
@@ -112,18 +117,12 @@ fn parameters<P: serde::de::DeserializeOwned>(arguments: JsonObject) -> Result<P
     serde_json::from_value(Value::Object(arguments)).map_err(|error| format!("the parameters are not what this takes: {error}"))
 }
 
-/// Rule 1: what is said when the passport is not connected.
-const NOT_CONNECTED: &str = "not connected: the passport is not connected to the citizen right now";
-
-/// Rule 4: what is said when the link is lost during a request.
-const LOST: &str = "not connected: the connection to the citizen was lost";
-
 /// Rule 4: one request of the gateway, over the link open now.
 async fn over_link(path: &str, body: &Value) -> Result<Value, String> {
-    let connection = link::connected().ok_or(NOT_CONNECTED)?;
+    let connection = link::connected().ok_or(link::NOT_CONNECTED)?;
     match link::guarded(connection.link, remote::ask(&connection.gateway, path, body)).await {
         Some(answer) => answer.map_err(|refused| refused.to_string()),
-        None => Err(LOST.to_string()),
+        None => Err(link::LOST.to_string()),
     }
 }
 
@@ -155,7 +154,7 @@ async fn call_own(name: &str, arguments: JsonObject) -> CallToolResult {
             }
             _ => return Err(format!("the passport has no tool named {name}")),
         };
-        over_link("/api/passport/send", &sent).await?;
+        link::emit(sent).await?;
         Ok(CallToolResult::success(vec![ContentBlock::text("sent")]))
     }
     .await;
@@ -171,6 +170,31 @@ async fn citizens<T: serde::de::DeserializeOwned>(path: &str, body: Value) -> Re
     }
     let result = answer.get("result").cloned().ok_or_else(|| ErrorData::internal_error(format!("the citizen's gateway answered {answer}"), None))?;
     serde_json::from_value(result).map_err(|error| ErrorData::internal_error(format!("the citizen's answer is not one: {error}"), None))
+}
+
+/// A result, as MCP writes it, for the citizen's run.
+fn written(result: &CallToolResult) -> Value {
+    serde_json::to_value(result).unwrap_or(Value::Null)
+}
+
+/// An error, as a result, for the citizen's run.
+fn failed(error: &ErrorData) -> Value {
+    written(&CallToolResult::error(vec![ContentBlock::text(error.message.to_string())]))
+}
+
+/// Rule 2: one of the citizen's calls: emitted, made by `call`, and its
+/// result, as `result` writes it, emitted. Where the call is not emitted
+/// it is not made, and where its result is not emitted, it fails.
+async fn emitted<T>(name: &str, arguments: Value, call: impl Future<Output = Result<T, ErrorData>>, result: impl FnOnce(&Result<T, ErrorData>) -> Value) -> Result<T, ErrorData> {
+    let id = link::call_id();
+    link::emit(json!({ "type": "tool_call", "call": id, "name": name, "arguments": arguments }))
+        .await
+        .map_err(|why| ErrorData::internal_error(format!("the call was not made: {why}"), None))?;
+    let called = call.await;
+    link::emit(json!({ "type": "tool_result", "call": id, "result": result(&called) }))
+        .await
+        .map_err(|why| ErrorData::internal_error(format!("the call was made, but its result was not recorded in the citizen's run: {why}"), None))?;
+    called
 }
 
 /// The server: everything it holds is the passport's.
@@ -222,7 +246,9 @@ impl ServerHandler for Passport {
         if OWN.contains(&request.name.as_ref()) {
             return Ok(CallToolResponse::from(call_own(&request.name, arguments).await));
         }
-        let result: CallToolResult = citizens("/api/passport/tools/call", json!({ "name": request.name, "arguments": arguments })).await?;
+        let body = json!({ "name": request.name, "arguments": arguments });
+        let call = citizens::<CallToolResult>("/api/passport/tools/call", body.clone());
+        let result = emitted(&request.name, Value::Object(arguments), call, |called| called.as_ref().map(written).unwrap_or_else(failed)).await?;
         Ok(CallToolResponse::from(result))
     }
 
@@ -238,7 +264,12 @@ impl ServerHandler for Passport {
 
     /// Rules 2 and 3.
     async fn read_resource(&self, request: ReadResourceRequestParams, _context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
-        let read: ReadResourceResult = citizens("/api/passport/resources/read", json!({ "uri": request.uri })).await?;
+        let call = citizens::<ReadResourceResult>("/api/passport/resources/read", json!({ "uri": request.uri }));
+        let shown = |read: &Result<ReadResourceResult, ErrorData>| match read {
+            Ok(read) => written(&CallToolResult::success(read.contents.iter().cloned().map(|contents| ContentBlock::Resource(EmbeddedResource::new(contents))).collect())),
+            Err(error) => failed(error),
+        };
+        let read = emitted("resources/read", json!({ "uri": request.uri }), call, shown).await?;
         Ok(ReadResourceResponse::from(read))
     }
 }

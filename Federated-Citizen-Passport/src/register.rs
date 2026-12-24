@@ -48,9 +48,6 @@ impl Agent {
 pub struct Registered {
     /// The agent the passport is of.
     pub agent: Agent,
-    /// The passport's own tool template, by id: how its messages are
-    /// told from others' in the agent's log.
-    pub template: String,
     /// The arguments.
     pub arguments: Arguments,
 }
@@ -97,7 +94,7 @@ pub async fn register(Json(request): Json<register::request::Request>) -> Result
     };
     let permissions = permissions(arguments.civilization);
     // Rule 3.
-    if REGISTERED.set(Registered { agent, template: request.template, arguments }).is_err() {
+    if REGISTERED.set(Registered { agent, arguments }).is_err() {
         return Err(refused(StatusCode::CONFLICT, "registered", "the passport is registered, and it never changes"));
     }
     // Rule 5.

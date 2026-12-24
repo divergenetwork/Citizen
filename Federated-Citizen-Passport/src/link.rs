@@ -4,18 +4,21 @@
 //! The rules:
 //!
 //! 1. **One link is one session**, made, and made again after [`RETRY`],
-//!    for as long as the passport lives. A session is four things, and
+//!    for as long as the passport lives. A session is five things, and
 //!    ends when any of them does: the citizen's gateway found
 //!    ([`remote::gateway`]); its deliveries and its notifications, two
-//!    streams opened on it; and the agent's log, watched. While a session
-//!    lasts, the passport is connected ([`connected`]); its failing never
-//!    fails the agent.
+//!    streams opened on it; the agent's log, watched; and its queue of
+//!    steps. While a session lasts, the passport is connected
+//!    ([`connected`]); its failing never fails the agent.
 //! 2. **Each link has its number**, which the gateway says first on the
-//!    deliveries. Everything the session reports carries it, and goes one
-//!    at a time, in the order it was observed ([`Report`]).
-//! 3. **The agent's log is the only word on its runs** ([`runs`]). Read to
-//!    where it stands, then followed: the citizen is told how the agent's
-//!    runs stand, then each begin and end, in the log's order.
+//!    deliveries. Everything the session tells the gateway carries it, and
+//!    goes as one step of its queue, one at a time, each answered before
+//!    the next, in the order it was observed. A step the gateway does not
+//!    take ends the session: nothing is ever skipped.
+//! 3. **The agent's log is the only word on its runs** ([`runs`]). It is
+//!    read from the last time a run began or ended, then followed: the
+//!    citizen is told how the agent's runs stand, then each begin and end,
+//!    in the log's order.
 //! 4. **A chat delivery** is each of its messages, sent to the agent
 //!    between `<Citizen-{id}>` and `</Citizen-{id}>`, `{id}` the
 //!    civilization's, each watched only to learn the key the civilization
@@ -27,13 +30,19 @@
 //!    watched: `delivered` once the agent has it, then the agent's answer,
 //!    or none where its run ended without one ([`answered`]). It is not
 //!    kept in step with the runs.
-//! 6. **On connecting**, the citizen's tools and resources are listed, and
+//! 6. **What the agent does as the citizen is emitted in lockstep**
+//!    ([`emit`]): once the log has been read as far as it stood when the
+//!    agent did it, so its run's beginning is told first, it is one step
+//!    of the queue, answered only once the citizen's run has emitted it,
+//!    or has not.
+//! 7. **On connecting**, the citizen's tools and resources are listed, and
 //!    the agent is told the lists changed; on disconnecting, it is told
 //!    again: the citizen's tools are gone from them. The citizen's own
 //!    notifications go to the agent, a list changed listed again first.
-//! 7. **A request made over a link ends with it** ([`guarded`]).
+//! 8. **A request made over a link ends with it** ([`guarded`]).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -47,7 +56,7 @@ use futures_util::StreamExt as _;
 use rmcp::model::{ContentBlock, Resource, ResourceListChangedNotification, ServerNotification, Tool, ToolListChangedNotification};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::peers::PEERS;
 use crate::remote;
@@ -57,26 +66,53 @@ use crate::{civilization, register};
 /// How long after a session ends another is made (rule 1).
 pub const RETRY: Duration = Duration::from_secs(5);
 
-/// How many of the log's last entries are read first (rule 3).
-const LAST: u64 = 64;
-
 /// How many keys seen in the log before their delivery learned them are
 /// kept (rule 4).
 const SEEN: usize = 256;
 
-/// One link: its number (rule 2), and the citizen's gateway.
+/// What is said when the passport is not connected.
+pub const NOT_CONNECTED: &str = "not connected: the passport is not connected to the citizen right now";
+
+/// What is said when the link is lost during a request (rule 8).
+pub const LOST: &str = "not connected: the connection to the citizen was lost";
+
+/// What is said when the citizen's run did not emit what was sent (rule 6).
+pub const NOT_EMITTED: &str = "not emitted: the citizen is not in a run that could show it";
+
+/// How far the session's reader of the log has read (rules 3 and 6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Read {
+    /// Whether it reads the log as it is written.
+    pub live: bool,
+    /// The index of the last entry it read.
+    pub index: Option<u64>,
+}
+
+impl Read {
+    /// Whether it has read as far as the entry of the index.
+    fn reached(&self, latest: Option<u64>) -> bool {
+        self.live && latest.is_none_or(|latest| self.index.is_some_and(|index| index >= latest))
+    }
+}
+
+/// One link: its number (rule 2), the citizen's gateway, its queue, and
+/// how far its reader has read.
 #[derive(Debug, Clone)]
 pub struct Connection {
     /// The link's number, as the gateway gave it.
     pub link: u64,
     /// The citizen's gateway.
     pub gateway: reference::Tool,
+    /// The session's queue.
+    steps: mpsc::UnboundedSender<Step>,
+    /// How far the session's reader has read.
+    read: watch::Receiver<Read>,
 }
 
 /// The link, while the passport is connected (rule 1).
 static CONNECTED: LazyLock<watch::Sender<Option<Connection>>> = LazyLock::new(|| watch::Sender::new(None));
 
-/// The citizen's tools and resources, as last listed (rule 6).
+/// The citizen's tools and resources, as last listed (rule 7).
 pub static TOOLS: Mutex<Vec<Tool>> = Mutex::const_new(Vec::new());
 pub static RESOURCES: Mutex<Vec<Resource>> = Mutex::const_new(Vec::new());
 
@@ -85,7 +121,7 @@ pub fn connected() -> Option<Connection> {
     CONNECTED.borrow().clone()
 }
 
-/// Rule 7: `work`, done over the link of the number; `None` where the
+/// Rule 8: `work`, done over the link of the number; `None` where the
 /// link is lost first.
 pub async fn guarded<T>(link: u64, work: impl Future<Output = T>) -> Option<T> {
     let mut changes = CONNECTED.subscribe();
@@ -127,6 +163,15 @@ impl Report {
             Report::Decided { key, decisions } => ("/api/passport/decided", json!({ "link": link, "key": key, "decisions": decisions })),
         }
     }
+}
+
+/// One step of a session's queue (rule 2).
+#[derive(Debug)]
+enum Step {
+    /// A report.
+    Report(Report),
+    /// What the agent does, to emit (rule 6), and where its answer goes.
+    Emit(Value, oneshot::Sender<Result<(), String>>),
 }
 
 /// A chat delivery not yet seen whole in the log (rule 4).
@@ -204,8 +249,8 @@ impl Pending {
 /// One session's own (rules 1 and 2).
 #[derive(Clone)]
 struct Session {
-    /// Where its reports go, to be sent in order.
-    reports: mpsc::UnboundedSender<Report>,
+    /// Its queue.
+    steps: mpsc::UnboundedSender<Step>,
     /// Its chat deliveries waited for.
     pending: Arc<Mutex<Pending>>,
 }
@@ -213,7 +258,7 @@ struct Session {
 impl Session {
     fn report(&self, report: Option<Report>) {
         if let Some(report) = report {
-            let _ = self.reports.send(report);
+            let _ = self.steps.send(Step::Report(report));
         }
     }
 }
@@ -229,13 +274,13 @@ pub async fn run() {
     }
 }
 
-/// Rule 6: the agent told its lists changed.
+/// Rule 7: the agent told its lists changed.
 async fn lists_changed() {
     PEERS.broadcast(ServerNotification::ToolListChangedNotification(ToolListChangedNotification::default())).await;
     PEERS.broadcast(ServerNotification::ResourceListChangedNotification(ResourceListChangedNotification::default())).await;
 }
 
-/// Rule 6: disconnected.
+/// Rule 7: disconnected.
 async fn disconnected() {
     if CONNECTED.send_replace(None).is_some() {
         TOOLS.lock().await.clear();
@@ -244,7 +289,7 @@ async fn disconnected() {
     }
 }
 
-/// Rule 6: the citizen's tools listed again.
+/// Rule 7: the citizen's tools listed again.
 async fn refresh_tools(gateway: &reference::Tool) {
     if let Ok(answer) = remote::ask(gateway, "/api/passport/tools/list", &json!({})).await
         && let Some(tools) = answer.pointer("/result/tools").and_then(|tools| serde_json::from_value::<Vec<Tool>>(tools.clone()).ok())
@@ -253,7 +298,7 @@ async fn refresh_tools(gateway: &reference::Tool) {
     }
 }
 
-/// Rule 6: the citizen's resources listed again.
+/// Rule 7: the citizen's resources listed again.
 async fn refresh_resources(gateway: &reference::Tool) {
     if let Ok(answer) = remote::ask(gateway, "/api/passport/resources/list", &json!({})).await
         && let Some(resources) = answer.pointer("/result/resources").and_then(|resources| serde_json::from_value::<Vec<Resource>>(resources.clone()).ok())
@@ -262,15 +307,85 @@ async fn refresh_resources(gateway: &reference::Tool) {
     }
 }
 
-/// Rule 2: the session's reports, sent one at a time, in order, for as
-/// long as anything of the session can report.
-async fn reporting(connection: Connection, mut reports: mpsc::UnboundedReceiver<Report>) {
-    while let Some(report) = reports.recv().await {
-        let (path, body) = report.written(connection.link);
-        if let Err(why) = remote::ask(&connection.gateway, path, &body).await {
-            eprintln!("link: a report was not made: {why}");
+/// Rule 2: whether the gateway's refusal is of `kind`.
+fn refused_as(refused: &remote::Refused, kind: &str) -> bool {
+    matches!(refused, remote::Refused::Answered(_, reason) if reason.get("kind").and_then(Value::as_str) == Some(kind))
+}
+
+/// Rule 2: the session's queue, its steps taken one at a time, in order,
+/// until one is not taken; then why.
+async fn queue(connection: (u64, reference::Tool), mut steps: mpsc::UnboundedReceiver<Step>) -> String {
+    let (link, gateway) = connection;
+    while let Some(step) = steps.recv().await {
+        match step {
+            Step::Report(report) => {
+                let (path, body) = report.written(link);
+                if let Err(why) = remote::ask(&gateway, path, &body).await {
+                    return format!("a report was not taken: {why}");
+                }
+            }
+            Step::Emit(item, answer) => match remote::ask(&gateway, "/api/passport/emit", &json!({ "link": link, "item": item })).await {
+                Ok(_) => {
+                    let _ = answer.send(Ok(()));
+                }
+                // The citizen's run did not emit it: the link is as it was.
+                Err(why) if refused_as(&why, "not_emitted") => {
+                    let _ = answer.send(Err(NOT_EMITTED.to_string()));
+                }
+                // Refused as malformed: the link is as it was.
+                Err(why) if refused_as(&why, "content") => {
+                    let _ = answer.send(Err(why.to_string()));
+                }
+                Err(why) => {
+                    let _ = answer.send(Err(LOST.to_string()));
+                    return format!("an emission was not taken: {why}");
+                }
+            },
         }
     }
+    "the session's queue ended".to_string()
+}
+
+/// Rules 3 and 6: the index of the agent's last log entry, of the kinds
+/// `include` names, or of every kind; `None` where there is none.
+async fn latest(include: Option<Value>) -> Result<Option<u64>, String> {
+    let registered = register::registered().ok_or("the passport is not registered")?;
+    let mut request = json!({ "of": { "type": "agent", "template": registered.agent.template, "index": registered.agent.index }, "last": 1 });
+    if let Some(include) = include {
+        request["include"] = include;
+    }
+    let request: logs::client::request::Frame = serde_json::from_value(request).map_err(|error| error.to_string())?;
+    let handle = civilization::handle().await?;
+    let (mut entries, _cancel) = match logs::client::execute::execute(&handle, &request).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            civilization::forget().await;
+            return Err(format!("the agent's log was not read: {error}"));
+        }
+    };
+    let mut last = None;
+    while let Some(frame) = entries.next().await {
+        match frame.map_err(|error| format!("the agent's log failed: {error}"))? {
+            logs::server::response::Frame::Item(entry) => {
+                let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
+                last = runs::item(&entry).and_then(index).or(last);
+            }
+            logs::server::response::Frame::Watch => {}
+            logs::server::response::Frame::Forbidden => return Err("the passport may not read its agent's log".to_string()),
+            logs::server::response::Frame::Error(error) => return Err(error.0.to_string()),
+        }
+    }
+    Ok(last)
+}
+
+/// An entry's index.
+fn index(item: &Value) -> Option<u64> {
+    item.get("logs_index").and_then(Value::as_u64)
+}
+
+/// Rule 3: the kinds a run begins and ends at.
+fn boundaries() -> Value {
+    json!(["active", "inactive", "undeployed"])
 }
 
 /// Rule 1: one session, until it ends.
@@ -294,11 +409,12 @@ async fn linked() -> Result<(), String> {
     let Ok(Delivery::Hello { link }) = serde_json::from_str::<Delivery>(&first.remove(0)) else {
         return Err("the citizen's gateway did not say the link's number first".to_string());
     };
-    // Rule 3: the agent's log.
+    // Rule 3: the agent's log, from the last time a run began or ended.
+    let from = latest(Some(boundaries())).await?.unwrap_or(0);
     let handle = civilization::handle().await?;
     let request: logs::client::request::Frame = serde_json::from_value(json!({
         "of": { "type": "agent", "template": registered.agent.template, "index": registered.agent.index },
-        "last": LAST,
+        "logs_index_from": from,
         "watch": true,
     }))
     .map_err(|error| error.to_string())?;
@@ -310,20 +426,20 @@ async fn linked() -> Result<(), String> {
         }
     };
     // Connected (rule 1).
-    let connection = Connection { link, gateway: gateway.clone() };
-    let (reports, queued) = mpsc::unbounded_channel();
-    tokio::spawn(reporting(connection.clone(), queued));
-    let session = Session { reports, pending: Arc::new(Mutex::new(Pending::default())) };
-    CONNECTED.send_replace(Some(connection));
+    let (steps, queued) = mpsc::unbounded_channel();
+    let mut stopped = tokio::spawn(queue((link, gateway.clone()), queued));
+    let (reading, read) = watch::channel(Read::default());
+    let session = Session { steps: steps.clone(), pending: Arc::new(Mutex::new(Pending::default())) };
+    CONNECTED.send_replace(Some(Connection { link, gateway: gateway.clone(), steps, read }));
     tokio::join!(refresh_tools(&gateway), refresh_resources(&gateway));
     lists_changed().await;
     for data in first {
         handed(&session, &data);
     }
     let mut state = runs::State::default();
-    let mut live = false;
     loop {
         tokio::select! {
+            stopped = &mut stopped => return Err(stopped.unwrap_or_else(|error| error.to_string())),
             frame = deliveries.next() => {
                 let Some(Ok(Frame::Body(bytes))) = frame else { return Err("the citizen's deliveries ended".to_string()) };
                 delivered.extend_from_slice(&bytes);
@@ -344,7 +460,8 @@ async fn linked() -> Result<(), String> {
                     logs::server::response::Frame::Item(entry) => {
                         let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
                         let Some(entry) = runs::item(&entry) else { continue };
-                        for told in runs::step(&mut state, entry, &registered.template) {
+                        let live = reading.borrow().live;
+                        for told in runs::step(&mut state, entry) {
                             if !live {
                                 continue;
                             }
@@ -357,11 +474,15 @@ async fn linked() -> Result<(), String> {
                                 }
                             }
                         }
+                        // Rule 6: read this far, once what it tells is queued.
+                        if let Some(index) = index(entry) {
+                            reading.send_modify(|read| read.index = Some(read.index.map_or(index, |last| last.max(index))));
+                        }
                     }
                     // Rule 3: where the agent's runs stand, then followed.
                     logs::server::response::Frame::Watch => {
-                        live = true;
-                        session.report(Some(Report::Run(state.running.is_some())));
+                        session.report(Some(Report::Run(state.running)));
+                        reading.send_modify(|read| read.live = true);
                     }
                     logs::server::response::Frame::Forbidden => return Err("the passport may not read its agent's log".to_string()),
                     logs::server::response::Frame::Error(error) => return Err(error.0.to_string()),
@@ -369,6 +490,29 @@ async fn linked() -> Result<(), String> {
             }
         }
     }
+}
+
+/// Rule 6: what the agent does as the citizen, emitted: once the log has
+/// been read as far as it stood when it was done, one step of the queue,
+/// answered once the citizen's run has emitted it, or has not.
+pub async fn emit(item: Value) -> Result<(), String> {
+    let connection = connected().ok_or(NOT_CONNECTED)?;
+    let work = async {
+        let latest = latest(None).await?;
+        let mut read = connection.read.clone();
+        read.wait_for(|read| read.reached(latest)).await.map_err(|_| LOST.to_string())?;
+        let (answer, answered) = oneshot::channel();
+        connection.steps.send(Step::Emit(item, answer)).map_err(|_| LOST.to_string())?;
+        answered.await.map_err(|_| LOST.to_string())?
+    };
+    guarded(connection.link, work).await.unwrap_or_else(|| Err(LOST.to_string()))
+}
+
+/// The id of a call the agent makes on one of the citizen's tools, as its
+/// emission and its result's carry it.
+pub fn call_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("call{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// One delivery, handed to its own task.
@@ -382,7 +526,7 @@ fn handed(session: &Session, data: &str) {
     }
 }
 
-/// Rule 6: one of the citizen's notifications.
+/// Rule 7: one of the citizen's notifications.
 async fn notified(gateway: &reference::Tool, data: &str) {
     let Ok(notification) = serde_json::from_str::<ServerNotification>(data) else { return };
     match notification {
@@ -590,10 +734,42 @@ mod tests {
         assert_eq!(Report::Outcome { id: 2, outcome: "joined" }.written(4).1, json!({ "link": 4, "id": 2, "outcome": "joined" }));
     }
 
+    #[test]
+    fn an_emission_waits_until_the_log_is_read_live_as_far_as_it_stood() {
+        let read = |live, index| Read { live, index };
+        assert!(!read(false, Some(9)).reached(Some(5)), "not yet live");
+        assert!(!read(true, Some(4)).reached(Some(5)));
+        assert!(read(true, Some(5)).reached(Some(5)));
+        assert!(read(true, None).reached(None), "an empty log");
+        assert!(!read(true, None).reached(Some(0)));
+    }
+
+    #[test]
+    fn the_log_is_read_from_where_a_run_last_began_or_ended() {
+        let request: logs::client::request::Frame = serde_json::from_value(json!({ "of": { "type": "agent", "template": "t", "index": 0 }, "last": 1, "include": boundaries() })).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap()["include"], boundaries());
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_at_the_first_step_not_taken() {
+        let gateway = reference::Tool { template: "g".into(), owner: reference::Owner::Template };
+        let (steps, queued) = mpsc::unbounded_channel();
+        let (answer, answered) = oneshot::channel();
+        steps.send(Step::Emit(json!({ "type": "text", "text": "x" }), answer)).unwrap();
+        steps.send(Step::Report(Report::Run(false))).unwrap();
+        // No civilization here: the first step is not taken, and the one
+        // after it never is.
+        let why = queue((1, gateway), queued).await;
+        assert!(why.starts_with("an emission was not taken"), "{why}");
+        assert_eq!(answered.await, Ok(Err(LOST.to_string())));
+    }
+
     #[tokio::test]
     async fn a_request_ends_with_its_link() {
         let gateway = reference::Tool { template: "g".into(), owner: reference::Owner::Template };
-        CONNECTED.send_replace(Some(Connection { link: 7, gateway }));
+        let (steps, _queued) = mpsc::unbounded_channel();
+        let (_reading, read) = watch::channel(Read::default());
+        CONNECTED.send_replace(Some(Connection { link: 7, gateway, steps, read }));
         let waiting = tokio::spawn(guarded(7, std::future::pending::<()>()));
         tokio::task::yield_now().await;
         CONNECTED.send_replace(None);
