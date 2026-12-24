@@ -13,7 +13,6 @@
 
 mod api;
 mod arguments;
-mod caller;
 mod civilization;
 mod link;
 mod mcp;

@@ -1,6 +1,8 @@
-//! The gateway's API, beneath `/api`.
+//! The gateway's API, beneath `/api`. Who may call it is the civilization's
+//! to say, by its grants of `api` over this tool: the gateway reads nothing
+//! of who called. Before its registration, every request is `409`.
 //!
-//! For the gateway's own agent alone, any other caller `403`:
+//! For the gateway's own agent:
 //!
 //! 1. `POST /api/watch`: everything the agent is told, as server-sent
 //!    events, each one item as JSON, how the link stands first
@@ -15,7 +17,7 @@
 //! 3. `POST /api/emitted`, `{"watch":…,"id":…,"emitted":…}`: the agent's
 //!    acknowledgement of an emission; `409` `stale_watch` as above.
 //!
-//! For the passport, which comes as an account, any other caller `403`:
+//! For the passport:
 //!
 //! 4. `POST /api/passport/messages`: the link, a stream of deliveries as
 //!    server-sent events, its number first. While it is open, the
@@ -51,7 +53,7 @@ use std::convert::Infallible;
 use std::sync::LazyLock;
 
 use axum::Json;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use diverge_sdk::civilization::endpoints::agents;
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
@@ -64,7 +66,7 @@ use serde_json::{Value, json};
 
 use crate::link::{Delivery, Link, NotEmitted, Outcome, Stale};
 use crate::watch::{Content, Watch};
-use crate::{caller, civilization, register, scope};
+use crate::{civilization, register, scope};
 
 /// The passport's link.
 pub static LINK: LazyLock<Link> = LazyLock::new(Link::default);
@@ -85,17 +87,6 @@ fn registered() -> Result<&'static register::Registered, Refusal> {
     register::registered().ok_or_else(|| refused(StatusCode::CONFLICT, "unregistered", "the gateway is not registered"))
 }
 
-/// Rules 1 and 2: the caller is the gateway's own agent.
-fn own_agent(headers: &HeaderMap) -> Result<(), Refusal> {
-    caller::own_agent(headers, &registered()?.agent).map_err(|why| refused(StatusCode::FORBIDDEN, "forbidden", &why))
-}
-
-/// Rules 3 to 8: the caller is an account, as the passport comes.
-fn passport(headers: &HeaderMap) -> Result<(), Refusal> {
-    registered()?;
-    caller::passport(headers).map_err(|why| refused(StatusCode::FORBIDDEN, "forbidden", &why))
-}
-
 /// The open watch, for as long as this lives.
 struct Watching(u64);
 
@@ -107,8 +98,8 @@ impl Drop for Watching {
 }
 
 /// `POST /api/watch`: rule 1.
-pub async fn watch(headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
-    own_agent(&headers)?;
+pub async fn watch() -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
+    registered()?;
     let (number, mut items) = LINK.watch(&WATCH).await;
     let events = async_stream::stream! {
         let _open = Watching(number);
@@ -152,8 +143,8 @@ async fn delivered(by: u64, make: impl FnOnce(u64) -> Delivery) -> Result<Json<V
 }
 
 /// `POST /api/deliver`: rule 2.
-pub async fn deliver(headers: HeaderMap, Json(body): Json<Delivered>) -> Result<Json<Value>, Refusal> {
-    own_agent(&headers)?;
+pub async fn deliver(Json(body): Json<Delivered>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     if body.messages.is_empty() || body.messages.iter().any(|message| message.content.is_empty()) {
         return Err(refused(StatusCode::BAD_REQUEST, "content", "messages are needed, each with content"));
     }
@@ -161,8 +152,8 @@ pub async fn deliver(headers: HeaderMap, Json(body): Json<Delivered>) -> Result<
 }
 
 /// `POST /api/decide`: rule 2.
-pub async fn decide(headers: HeaderMap, Json(body): Json<Decide>) -> Result<Json<Value>, Refusal> {
-    own_agent(&headers)?;
+pub async fn decide(Json(body): Json<Decide>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     let decision = body.decision;
     delivered(body.watch, |id| Delivery::Decision { id, decision }).await
 }
@@ -177,8 +168,8 @@ pub struct Emitted {
 }
 
 /// `POST /api/emitted`: rule 3.
-pub async fn emitted(headers: HeaderMap, Json(body): Json<Emitted>) -> Result<Json<Value>, Refusal> {
-    own_agent(&headers)?;
+pub async fn emitted(Json(body): Json<Emitted>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     LINK.emitted(body.watch, body.id, body.emitted, &WATCH).await.map_err(stale)?;
     Ok(Json(json!({})))
 }
@@ -194,8 +185,8 @@ impl Drop for Linked {
 }
 
 /// `POST /api/passport/messages`: rule 3.
-pub async fn messages(headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
-    passport(&headers)?;
+pub async fn messages() -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
+    registered()?;
     let (number, mut deliveries) = LINK.open(&WATCH).await;
     let events = async_stream::stream! {
         let _open = Linked(number);
@@ -218,8 +209,8 @@ pub struct Answered {
 }
 
 /// `POST /api/passport/outcome`: rule 4.
-pub async fn outcome(headers: HeaderMap, Json(body): Json<Answered>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn outcome(Json(body): Json<Answered>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     LINK.outcome(body.link, body.id, body.outcome, &WATCH).await;
     Ok(Json(json!({})))
 }
@@ -234,8 +225,8 @@ pub struct Echoed {
 }
 
 /// `POST /api/passport/echoed`: rule 4.
-pub async fn echoed(headers: HeaderMap, Json(body): Json<Echoed>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn echoed(Json(body): Json<Echoed>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     LINK.echoed(body.link, body.id, body.going, &WATCH).await;
     Ok(Json(json!({})))
 }
@@ -249,8 +240,8 @@ pub struct Dropped {
 }
 
 /// `POST /api/passport/dropped`: rule 4.
-pub async fn dropped(headers: HeaderMap, Json(body): Json<Dropped>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn dropped(Json(body): Json<Dropped>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     LINK.dropped(body.link, body.id, &WATCH).await;
     Ok(Json(json!({})))
 }
@@ -265,8 +256,8 @@ pub struct Decided {
 }
 
 /// `POST /api/passport/decided`: rule 4.
-pub async fn decided(headers: HeaderMap, Json(body): Json<Decided>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn decided(Json(body): Json<Decided>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     LINK.decided(body.link, body.key, body.decisions, &WATCH).await;
     Ok(Json(json!({})))
 }
@@ -280,15 +271,15 @@ pub struct Ran {
 }
 
 /// `POST /api/passport/run`: rule 4.
-pub async fn run(headers: HeaderMap, Json(body): Json<Ran>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn run(Json(body): Json<Ran>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     LINK.ran(body.link, body.running, &WATCH).await;
     Ok(Json(json!({})))
 }
 
 /// `POST /api/passport/notifications`: rule 5.
-pub async fn notifications(headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
-    passport(&headers)?;
+pub async fn notifications() -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
+    registered()?;
     let mut notices = scope::NOTICES.subscribe();
     let scope = scope::upstream().await.map_err(|error| refused(StatusCode::BAD_GATEWAY, "agent", &error.message))?;
     let mut ended = scope.ended.subscribe();
@@ -322,20 +313,20 @@ fn answered<T: Serialize>(answer: Result<T, ErrorData>) -> Json<Value> {
 }
 
 /// `POST /api/passport/tools/list`: rule 6.
-pub async fn list_tools(headers: HeaderMap) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn list_tools() -> Result<Json<Value>, Refusal> {
+    registered()?;
     Ok(answered(scope::list_tools().await))
 }
 
 /// `POST /api/passport/tools/call`: rule 6.
-pub async fn call_tool(headers: HeaderMap, Json(params): Json<CallToolRequestParams>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn call_tool(Json(params): Json<CallToolRequestParams>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     Ok(answered(scope::call_tool(params).await))
 }
 
 /// `POST /api/passport/resources/list`: rule 6.
-pub async fn list_resources(headers: HeaderMap) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn list_resources() -> Result<Json<Value>, Refusal> {
+    registered()?;
     Ok(answered(scope::list_resources().await))
 }
 
@@ -347,8 +338,8 @@ pub struct Read {
 }
 
 /// `POST /api/passport/resources/read`: rule 6.
-pub async fn read_resource(headers: HeaderMap, Json(body): Json<Read>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn read_resource(Json(body): Json<Read>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     Ok(answered(scope::read_resource(body.uri).await))
 }
 
@@ -361,8 +352,8 @@ pub struct Emit {
 }
 
 /// `POST /api/passport/emit`: rule 8.
-pub async fn emit(headers: HeaderMap, Json(body): Json<Emit>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn emit(Json(body): Json<Emit>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     if let Content::Image { data, mime_type } | Content::Audio { data, mime_type } = &body.item
         && (data.is_empty() || mime_type.is_empty())
     {
@@ -391,8 +382,8 @@ pub struct Emission {
 }
 
 /// `POST /api/passport/emission`: rule 8.
-pub async fn emission(headers: HeaderMap, Json(body): Json<Emission>) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn emission(Json(body): Json<Emission>) -> Result<Json<Value>, Refusal> {
+    registered()?;
     let answered = LINK.emission(body.link, body.id).await.map_err(not_emitted)?;
     match answered.await {
         Ok(true) => Ok(Json(json!({}))),
@@ -401,8 +392,8 @@ pub async fn emission(headers: HeaderMap, Json(body): Json<Emission>) -> Result<
 }
 
 /// `POST /api/passport/whoami`: rule 8.
-pub async fn whoami(headers: HeaderMap) -> Result<Json<Value>, Refusal> {
-    passport(&headers)?;
+pub async fn whoami() -> Result<Json<Value>, Refusal> {
+    registered()?;
     let unreached = |why: String| refused(StatusCode::BAD_GATEWAY, "civilization", &why);
     let own = registered()?.agent.reference();
     let handle = civilization::handle().await.map_err(unreached)?;
