@@ -49,11 +49,11 @@ pub enum Told {
 }
 
 impl Told {
-    /// The body the gateway takes.
-    pub fn body(self) -> Value {
+    /// The body the gateway takes, told by the link of the number.
+    pub fn body(self, link: u64) -> Value {
         match self {
-            Told::Begin { by_delivery } => json!({ "state": "begin", "by_delivery": by_delivery }),
-            Told::End => json!({ "state": "end" }),
+            Told::Begin { by_delivery } => json!({ "state": "begin", "link": link, "by_delivery": by_delivery }),
+            Told::End => json!({ "state": "end", "link": link }),
         }
     }
 }

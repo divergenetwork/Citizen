@@ -7,7 +7,7 @@
 //! 2. `text`, `image`, `audio`, `reasoning` and `refusal` are what the
 //!    agent says: its text, image, audio, reasoning or refusal.
 //! 3. `begin` and `end` are the home agent's run beginning and ending
-//!    ([`pump`](crate::pump)).
+//!    ([`pump`](crate::pump)); `disconnected`, the passport's link ending.
 //! 4. `decided` with decisions is the answer to the structured decision
 //!    of its key; with none, the home agent's run ended without one,
 //!    which is fatal to the run.
@@ -34,6 +34,7 @@ enum Item {
     Refusal { text: String },
     Begin { by_delivery: bool },
     End,
+    Disconnected,
     Decided { key: String, decisions: Option<Value> },
 }
 
@@ -48,6 +49,8 @@ pub enum Converted {
     Begin { by_delivery: bool },
     /// Rule 3: the home agent's run ended.
     End,
+    /// Rule 3: the passport's link ended.
+    Disconnected,
 }
 
 /// A notification whose message is `message`.
@@ -93,6 +96,7 @@ pub fn convert(data: &str) -> Converted {
         Item::Refusal { text } => AgenticLoopChunk::AssistantRefusal(AssistantRefusalChunk { r#type: Default::default(), parent_tool_call_id: None, logprobs: None, inner: TextContent::new(text) }),
         Item::Begin { by_delivery } => return Converted::Begin { by_delivery },
         Item::End => return Converted::End,
+        Item::Disconnected => return Converted::Disconnected,
         Item::Decided { key, decisions } => return decided(key, decisions),
     };
     Converted::Chunks(vec![chunk])
@@ -129,6 +133,7 @@ mod tests {
     fn the_home_runs_are_told() {
         assert_eq!(convert(r#"{"type":"begin","by_delivery":true}"#), Converted::Begin { by_delivery: true });
         assert_eq!(convert(r#"{"type":"end"}"#), Converted::End);
+        assert_eq!(convert(r#"{"type":"disconnected"}"#), Converted::Disconnected);
     }
 
     #[test]

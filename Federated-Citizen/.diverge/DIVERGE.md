@@ -129,6 +129,9 @@ answers as the citizen with its passport's tools.
 
 - **A structured decision** is answered with your agent's own answer. Your agent's run ending before it
   answers ends the citizen's run with an error.
+- **A connection lost ends the citizen's run with an error**, whether it is the passport's or the
+  citizen's own. When the passport connects again while your agent is still in its run, a new run of
+  the citizen's begins at once.
 
 ## What it is allowed to do
 

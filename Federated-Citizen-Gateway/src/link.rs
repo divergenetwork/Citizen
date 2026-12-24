@@ -17,6 +17,13 @@
 //!      agent.
 //! 4. **No time limit.** A delivery waits for the passport's answer, or
 //!    its stream's end, however long that is.
+//! 5. **Each stream is numbered, and says so first** (`hello`). What the
+//!    passport reports of its agent's runs and answers carries the number
+//!    of the stream it is connected by, and a number not the open
+//!    stream's is ignored: a late report of a link gone changes nothing.
+//! 6. **The home agent's runs, as the open stream last reported them**,
+//!    are remembered ([`Link::home`]); a stream that ends leaves the home
+//!    agent not known to be in one.
 
 use std::collections::HashMap;
 
@@ -29,6 +36,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delivery {
+    /// The stream's number, first on it (rule 5).
+    Hello { link: u64 },
     /// Chat messages, for the home agent.
     Chat { id: u64, messages: Vec<Message> },
     /// A structured decision, for the home agent to answer.
@@ -85,6 +94,8 @@ struct Inner {
     /// The deliveries not yet answered: the stream each was sent on, and
     /// where its answer goes.
     waiting: HashMap<u64, (u64, oneshot::Sender<Outcome>)>,
+    /// Rule 6: whether the home agent is in a run.
+    home: bool,
 }
 
 /// The link.
@@ -101,19 +112,47 @@ impl Link {
         let mut inner = self.inner.lock().await;
         inner.number += 1;
         let number = inner.number;
+        // Rule 5.
+        let _ = sender.send(Delivery::Hello { link: number });
         inner.open = Some((number, sender));
         inner.waiting.retain(|_, (stream, _)| *stream == number);
+        inner.home = false;
         (number, receiver)
     }
 
     /// The stream of the number has ended: what waited on it is not
-    /// carried (rule 3).
-    pub async fn close(&self, number: u64) {
+    /// carried (rule 3), and the home agent is not known to be in a run
+    /// (rule 6). Whether it was the open stream.
+    pub async fn close(&self, number: u64) -> bool {
         let mut inner = self.inner.lock().await;
+        inner.waiting.retain(|_, (stream, _)| *stream != number);
         if inner.open.as_ref().is_some_and(|(open, _)| *open == number) {
             inner.open = None;
+            inner.home = false;
+            return true;
         }
-        inner.waiting.retain(|_, (stream, _)| *stream != number);
+        false
+    }
+
+    /// Rule 5: whether `link` is the open stream's number.
+    pub async fn current(&self, link: u64) -> bool {
+        self.inner.lock().await.open.as_ref().is_some_and(|(open, _)| *open == link)
+    }
+
+    /// Rules 5 and 6: the home agent's run began or ended, as the stream
+    /// `link` reports it. Whether it is the open stream's report.
+    pub async fn ran(&self, link: u64, running: bool) -> bool {
+        let mut inner = self.inner.lock().await;
+        if !inner.open.as_ref().is_some_and(|(open, _)| *open == link) {
+            return false;
+        }
+        inner.home = running;
+        true
+    }
+
+    /// Rule 6: whether the home agent is in a run, as last reported.
+    pub async fn home(&self) -> bool {
+        self.inner.lock().await.home
     }
 
     /// Whether a stream is open (rule 1).
@@ -174,6 +213,7 @@ mod tests {
     async fn the_passports_answer_decides() {
         let link = Arc::new(Link::default());
         let (_, mut deliveries) = link.open().await;
+        assert_eq!(deliveries.recv().await, Some(Delivery::Hello { link: 1 }));
         let waiting = tokio::spawn({
             let link = Arc::clone(&link);
             async move { link.deliver(chat).await }
@@ -198,13 +238,29 @@ mod tests {
             let link = Arc::clone(&link);
             async move { link.deliver(chat).await }
         });
-        assert!(deliveries.recv().await.is_some());
+        assert!(deliveries.recv().await.is_some(), "hello");
+        assert!(deliveries.recv().await.is_some(), "the delivery");
         let (second, _newer) = link.open().await;
         assert_eq!(waiting.await.unwrap(), Err(Failure::NotCarried));
         // The first stream's end does not close the second.
-        link.close(first).await;
+        assert!(!link.close(first).await);
         assert!(link.connected().await);
-        link.close(second).await;
+        assert!(link.close(second).await);
         assert!(!link.connected().await);
+    }
+
+    #[tokio::test]
+    async fn only_the_open_streams_reports_count() {
+        let link = Link::default();
+        let (first, _) = link.open().await;
+        assert!(link.ran(first, true).await);
+        assert!(link.home().await);
+        let (second, _) = link.open().await;
+        assert!(!link.home().await, "a new stream knows nothing yet");
+        assert!(!link.ran(first, true).await, "a late report of the stream gone");
+        assert!(!link.home().await);
+        assert!(link.ran(second, true).await);
+        assert!(link.close(second).await);
+        assert!(!link.home().await, "a stream that ends leaves the home agent not known to be in a run");
     }
 }

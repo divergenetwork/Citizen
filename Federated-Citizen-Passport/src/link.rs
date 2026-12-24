@@ -24,6 +24,13 @@
 //!    without one ([`answered`]).
 //! 5. **The citizen's notifications** go to the agent: a list changed is
 //!    listed again first, and then said.
+//! 6. **Each link has its number**, which the gateway says first on the
+//!    deliveries. What the passport tells the citizen of the agent's runs,
+//!    and an answer to a structured decision, carries the number of the
+//!    link it is told by; the gateway ignores a link's that is gone.
+//! 7. **A request made over a link ends with it** ([`guarded`]): a call,
+//!    a read, a send waiting when the link is lost is answered at once
+//!    that it was lost.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -48,22 +55,45 @@ use crate::{civilization, register};
 /// How long after the link is lost it is made again (rule 1).
 pub const RETRY: Duration = Duration::from_secs(5);
 
-/// The citizen's gateway, while the passport is connected (rule 1).
-static CONNECTED: LazyLock<watch::Sender<Option<reference::Tool>>> = LazyLock::new(|| watch::Sender::new(None));
+/// One link: its number (rule 6), and the citizen's gateway.
+#[derive(Debug, Clone)]
+pub struct Connection {
+    /// The link's number, as the gateway gave it.
+    pub link: u64,
+    /// The citizen's gateway.
+    pub gateway: reference::Tool,
+}
+
+/// The link, while the passport is connected (rule 1).
+static CONNECTED: LazyLock<watch::Sender<Option<Connection>>> = LazyLock::new(|| watch::Sender::new(None));
 
 /// The citizen's tools and resources, as last listed (rule 2).
 pub static TOOLS: Mutex<Vec<Tool>> = Mutex::const_new(Vec::new());
 pub static RESOURCES: Mutex<Vec<Resource>> = Mutex::const_new(Vec::new());
 
-/// The citizen's gateway, where the passport is connected (rule 1).
-pub fn connected() -> Option<reference::Tool> {
+/// The link, where the passport is connected (rule 1).
+pub fn connected() -> Option<Connection> {
     CONNECTED.borrow().clone()
+}
+
+/// Rule 7: `work`, done over the link of the number; `None` where the
+/// link is lost first.
+pub async fn guarded<T>(link: u64, work: impl Future<Output = T>) -> Option<T> {
+    let mut changes = CONNECTED.subscribe();
+    // The link first: a request over a link already lost is answered so,
+    // whatever its work would have done.
+    tokio::select! {
+        biased;
+        _ = changes.wait_for(|now| now.as_ref().map(|connection| connection.link) != Some(link)) => None,
+        done = work => Some(done),
+    }
 }
 
 /// What the gateway delivers.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Delivery {
+    Hello { link: u64 },
     Chat { id: u64, messages: Vec<Message> },
     Decision { id: u64, decision: Decision },
 }
@@ -115,8 +145,8 @@ async fn refresh_resources(gateway: &reference::Tool) {
 /// Rule 4 of [`runs`]: the citizen told of the agent's runs, while
 /// connected.
 pub async fn tell(told: Told) {
-    if let Some(gateway) = connected()
-        && let Err(why) = remote::ask(&gateway, "/api/passport/run", &told.body()).await
+    if let Some(connection) = connected()
+        && let Err(why) = remote::ask(&connection.gateway, "/api/passport/run", &told.body(connection.link)).await
     {
         eprintln!("link: the citizen was not told of the agent's run: {why}");
     }
@@ -131,12 +161,28 @@ async fn linked() -> Result<(), String> {
     };
     let mut deliveries = opened("/api/passport/messages").await?;
     let mut notifications = opened("/api/passport/notifications").await?;
+    let (mut delivered, mut noticed): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    // Rule 6: the link's number, first.
+    let mut first: Vec<String> = Vec::new();
+    while first.is_empty() {
+        let Some(Ok(Frame::Body(bytes))) = deliveries.next().await else { return Err("the citizen's deliveries ended before they began".to_string()) };
+        delivered.extend_from_slice(&bytes);
+        first = remote::events(&mut delivered);
+    }
+    let Ok(Delivery::Hello { link }) = serde_json::from_str::<Delivery>(&first.remove(0)) else {
+        return Err("the citizen's gateway did not say the link's number first".to_string());
+    };
+    let connection = Connection { link, gateway: gateway.clone() };
     // Rule 2.
-    CONNECTED.send_replace(Some(gateway.clone()));
+    CONNECTED.send_replace(Some(connection.clone()));
     tokio::join!(refresh_tools(&gateway), refresh_resources(&gateway));
     lists_changed().await;
     tell(runs::announce().await).await;
-    let (mut delivered, mut noticed): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    for data in first {
+        if let Ok(delivery) = serde_json::from_str::<Delivery>(&data) {
+            tokio::spawn(deliver(connection.clone(), delivery));
+        }
+    }
     loop {
         tokio::select! {
             frame = deliveries.next() => {
@@ -145,7 +191,7 @@ async fn linked() -> Result<(), String> {
                 for data in remote::events(&mut delivered) {
                     match serde_json::from_str::<Delivery>(&data) {
                         Ok(delivery) => {
-                            tokio::spawn(deliver(gateway.clone(), delivery));
+                            tokio::spawn(deliver(connection.clone(), delivery));
                         }
                         Err(error) => eprintln!("link: a delivery was not one: {error}"),
                     }
@@ -188,7 +234,8 @@ pub fn wrapped(civilization: &str, content: &[ContentBlock]) -> Vec<ContentBlock
 }
 
 /// Rules 3 and 4: one delivery, and what became of it told back.
-async fn deliver(gateway: reference::Tool, delivery: Delivery) {
+async fn deliver(connection: Connection, delivery: Delivery) {
+    let gateway = connection.gateway;
     let outcome = |id: u64, delivered: bool| json!({ "id": id, "outcome": if delivered { "delivered" } else { "not_delivered" } });
     match delivery {
         Delivery::Chat { id, messages } => {
@@ -201,8 +248,9 @@ async fn deliver(gateway: reference::Tool, delivery: Delivery) {
                 let _ = remote::ask(&gateway, "/api/passport/outcome", &outcome(id, false)).await;
                 return;
             }
-            decide(&gateway, id, decision, outcome).await;
+            decide(&gateway, connection.link, id, decision, outcome).await;
         }
+        Delivery::Hello { .. } => {}
     }
 }
 
@@ -227,7 +275,7 @@ async fn chat(messages: &[Message]) -> bool {
 }
 
 /// Rule 4: a structured decision sent, watched, and its answer told.
-async fn decide(gateway: &reference::Tool, id: u64, decision: Decision, outcome: impl Fn(u64, bool) -> Value) {
+async fn decide(gateway: &reference::Tool, link: u64, id: u64, decision: Decision, outcome: impl Fn(u64, bool) -> Value) {
     let not_delivered = || async { remote::ask(gateway, "/api/passport/outcome", &outcome(id, false)).await };
     let (Ok(agent), Ok(handle)) = (agent(), civilization::handle().await) else {
         let _ = not_delivered().await;
@@ -278,7 +326,7 @@ async fn decide(gateway: &reference::Tool, id: u64, decision: Decision, outcome:
         let _ = not_delivered().await;
         return;
     }
-    let _ = remote::ask(gateway, "/api/passport/decided", &json!({ "key": decision.key, "decisions": decisions })).await;
+    let _ = remote::ask(gateway, "/api/passport/decided", &json!({ "link": link, "key": decision.key, "decisions": decisions })).await;
 }
 
 /// Rule 4: the agent's answers, as a run's response says them: each
@@ -316,9 +364,22 @@ mod tests {
         assert_eq!(answered(&decisions), json!({ "q1": { "probabilities": { "a": "0.7", "b": "0.3" } }, "q2": { "probabilities": ["0.5", "0.5"] }, "q3": { "noul": "0.2" } }));
     }
 
+    #[tokio::test]
+    async fn a_request_ends_with_its_link() {
+        let gateway = reference::Tool { template: "g".into(), owner: reference::Owner::Template };
+        CONNECTED.send_replace(Some(Connection { link: 7, gateway }));
+        let waiting = tokio::spawn(guarded(7, std::future::pending::<()>()));
+        tokio::task::yield_now().await;
+        CONNECTED.send_replace(None);
+        assert_eq!(waiting.await.unwrap(), None, "the link lost answers at once");
+        assert_eq!(guarded(7, async { 1 }).await, None, "a link already gone");
+    }
+
     #[test]
     fn deliveries_are_read() {
         let chat: Delivery = serde_json::from_value(json!({ "type": "chat", "id": 1, "messages": [{ "key": "k", "content": [{ "type": "text", "text": "hi" }] }] })).unwrap();
         assert!(matches!(chat, Delivery::Chat { id: 1, .. }));
+        let hello: Delivery = serde_json::from_value(json!({ "type": "hello", "link": 3 })).unwrap();
+        assert!(matches!(hello, Delivery::Hello { link: 3 }));
     }
 }

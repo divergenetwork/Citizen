@@ -9,7 +9,8 @@
 //! 1. **One watch at a time.** A new watch ends the one before it.
 //! 2. **Nothing is lost between watches.** While none is open, items
 //!    are held, up to [`HELD`], the oldest let go first, and the next
-//!    watch is sent them first.
+//!    watch is sent them, after how the home agent's runs stand: that
+//!    first, so the agent is in step before anything else.
 
 use std::collections::VecDeque;
 
@@ -56,6 +57,8 @@ pub enum Item {
     Begin { by_delivery: bool },
     /// The home agent's run ended.
     End,
+    /// The passport's link ended: the run open ends, with an error.
+    Disconnected,
     /// The home agent's answer to the structured decision of the key:
     /// its decisions, as a run's response chunk writes them; or none,
     /// where its run ended without one.
@@ -101,13 +104,14 @@ impl Watch {
         }
     }
 
-    /// A watch begins (rule 1): its number, and its items, the held
-    /// ones first (rule 2).
-    pub async fn begin(&self) -> (u64, mpsc::Receiver<Item>) {
-        let (sender, receiver) = mpsc::channel(HELD * 2);
+    /// A watch begins (rule 1): its number, and its items: `first`, how
+    /// the home agent's runs stand, then the held ones (rule 2).
+    pub async fn begin(&self, first: Item) -> (u64, mpsc::Receiver<Item>) {
+        let (sender, receiver) = mpsc::channel(HELD * 2 + 1);
         let mut inner = self.inner.lock().await;
         inner.number += 1;
         let number = inner.number;
+        let _ = sender.try_send(first);
         while let Some(item) = inner.held.pop_front() {
             let _ = sender.try_send(item);
         }
@@ -133,24 +137,28 @@ mod tests {
     async fn items_wait_for_the_next_watch() {
         let watch = Watch::default();
         watch.emit(Item::Text { text: "one".into() }).await;
-        let (first, mut items) = watch.begin().await;
+        let (first, mut items) = watch.begin(Item::End).await;
+        assert_eq!(items.recv().await, Some(Item::End), "how the runs stand, first");
         assert_eq!(items.recv().await, Some(Item::Text { text: "one".into() }));
         // A new watch ends the one before.
-        let (second, mut newer) = watch.begin().await;
+        let (second, mut newer) = watch.begin(Item::End).await;
         assert_eq!(items.recv().await, None);
+        assert_eq!(newer.recv().await, Some(Item::End));
         watch.end(first).await;
         watch.emit(Item::End).await;
         assert_eq!(newer.recv().await, Some(Item::End));
         watch.end(second).await;
-        watch.emit(Item::Begin { by_delivery: false }).await;
-        let (_, mut third) = watch.begin().await;
+        watch.emit(Item::Text { text: "three".into() }).await;
+        let (_, mut third) = watch.begin(Item::Begin { by_delivery: false }).await;
         assert_eq!(third.recv().await, Some(Item::Begin { by_delivery: false }));
+        assert_eq!(third.recv().await, Some(Item::Text { text: "three".into() }));
     }
 
     #[test]
     fn items_are_written_so() {
         assert_eq!(serde_json::to_value(Item::Begin { by_delivery: true }).unwrap(), json!({ "type": "begin", "by_delivery": true }));
         assert_eq!(serde_json::to_value(Item::End).unwrap(), json!({ "type": "end" }));
+        assert_eq!(serde_json::to_value(Item::Disconnected).unwrap(), json!({ "type": "disconnected" }));
         assert_eq!(serde_json::to_value(Item::Decided { key: "k".into(), decisions: None }).unwrap(), json!({ "type": "decided", "key": "k", "decisions": null }));
     }
 }

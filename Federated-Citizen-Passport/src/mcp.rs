@@ -11,6 +11,8 @@
 //!    told to its run. The agent is told whenever the lists change.
 //! 3. An answer the citizen's civilization gives is the agent's to read: a
 //!    tool's error is its error result.
+//! 4. **A request ends with the link it is made over**: one waiting when
+//!    the link is lost is answered at once that it was lost.
 
 use std::sync::Arc;
 
@@ -113,15 +115,26 @@ fn parameters<P: serde::de::DeserializeOwned>(arguments: JsonObject) -> Result<P
 /// Rule 1: what is said when the passport is not connected.
 const NOT_CONNECTED: &str = "not connected: the passport is not connected to the citizen right now";
 
+/// Rule 4: what is said when the link is lost during a request.
+const LOST: &str = "not connected: the connection to the citizen was lost";
+
+/// Rule 4: one request of the gateway, over the link open now.
+async fn over_link(path: &str, body: &Value) -> Result<Value, String> {
+    let connection = link::connected().ok_or(NOT_CONNECTED)?;
+    match link::guarded(connection.link, remote::ask(&connection.gateway, path, body)).await {
+        Some(answer) => answer.map_err(|refused| refused.to_string()),
+        None => Err(LOST.to_string()),
+    }
+}
+
 /// Rule 1: one of the passport's own tools, called. A failure is the
 /// tool's error result.
 async fn call_own(name: &str, arguments: JsonObject) -> CallToolResult {
     let outcome = async {
-        let gateway = link::connected().ok_or(NOT_CONNECTED)?;
         let sent = match name {
             WHOAMI => {
                 let Nothing {} = parameters(arguments)?;
-                let answer = remote::ask(&gateway, "/api/passport/whoami", &json!({})).await.map_err(|refused| refused.to_string())?;
+                let answer = over_link("/api/passport/whoami", &json!({})).await?;
                 return Ok(CallToolResult::structured(answer));
             }
             SEND_TEXT | SEND_REASONING | SEND_REFUSAL => {
@@ -142,7 +155,7 @@ async fn call_own(name: &str, arguments: JsonObject) -> CallToolResult {
             }
             _ => return Err(format!("the passport has no tool named {name}")),
         };
-        remote::ask(&gateway, "/api/passport/send", &sent).await.map_err(|refused| refused.to_string())?;
+        over_link("/api/passport/send", &sent).await?;
         Ok(CallToolResult::success(vec![ContentBlock::text("sent")]))
     }
     .await;
@@ -152,8 +165,7 @@ async fn call_own(name: &str, arguments: JsonObject) -> CallToolResult {
 /// Rule 3: the gateway's answer to one of the citizen's own MCP
 /// requests, as the agent reads it.
 async fn citizens<T: serde::de::DeserializeOwned>(path: &str, body: Value) -> Result<T, ErrorData> {
-    let gateway = link::connected().ok_or_else(|| ErrorData::internal_error(NOT_CONNECTED, None))?;
-    let answer = remote::ask(&gateway, path, &body).await.map_err(|refused| ErrorData::internal_error(refused.to_string(), None))?;
+    let answer = over_link(path, &body).await.map_err(|why| ErrorData::internal_error(why, None))?;
     if let Some(error) = answer.get("error") {
         return Err(serde_json::from_value(error.clone()).unwrap_or_else(|_| ErrorData::internal_error(error.to_string(), None)));
     }

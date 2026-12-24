@@ -20,10 +20,15 @@
 //! 5. `POST /api/passport/outcome`, `{"id":…,"outcome":"delivered" |
 //!    "not_delivered"}`: what became of a delivery. One not waited for is
 //!    `404`.
-//! 6. `POST /api/passport/decided`, `{"key":…,"decisions":{…} | null}`:
-//!    the home agent's answer to a structured decision, or none.
-//! 7. `POST /api/passport/run`, `{"state":"begin","by_delivery":…}` or
-//!    `{"state":"end"}`: the home agent's run began or ended.
+//! 6. `POST /api/passport/decided`, `{"link":…,"key":…,"decisions":{…} |
+//!    null}`: the home agent's answer to a structured decision, or none.
+//! 7. `POST /api/passport/run`, `{"state":"begin","link":…,"by_delivery":…}`
+//!    or `{"state":"end","link":…}`: the home agent's run began or ended.
+//!
+//! What 6 and 7 carry is the number of the stream of rule 4 the passport is
+//! connected by, which that stream says first; one not the open stream's is
+//! ignored ([`link`](crate::link)). When the open stream ends, the agent's
+//! run is told so (`disconnected`), and ends with an error.
 //! 8. `POST /api/passport/notifications`: the stream of the agent's MCP
 //!    notifications, as server-sent events, each one notification as MCP
 //!    writes it; it ends when the scope does ([`scope`](crate::scope)).
@@ -99,7 +104,9 @@ impl Drop for Watching {
 /// `POST /api/watch`: rule 1.
 pub async fn watch(headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
     own_agent(&headers)?;
-    let (number, mut items) = WATCH.begin().await;
+    // How the home agent's runs stand, first.
+    let first = if LINK.home().await { Item::Begin { by_delivery: false } } else { Item::End };
+    let (number, mut items) = WATCH.begin(first).await;
     let events = async_stream::stream! {
         let _open = Watching(number);
         while let Some(item) = items.recv().await {
@@ -144,7 +151,11 @@ struct Linked(u64);
 impl Drop for Linked {
     fn drop(&mut self) {
         let number = self.0;
-        tokio::spawn(async move { LINK.close(number).await });
+        tokio::spawn(async move {
+            if LINK.close(number).await {
+                WATCH.emit(Item::Disconnected).await;
+            }
+        });
     }
 }
 
@@ -184,6 +195,7 @@ pub async fn outcome(headers: HeaderMap, Json(body): Json<Answered>) -> Result<J
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Decided {
+    link: u64,
     key: String,
     decisions: Option<Value>,
 }
@@ -191,7 +203,9 @@ pub struct Decided {
 /// `POST /api/passport/decided`: rule 6.
 pub async fn decided(headers: HeaderMap, Json(body): Json<Decided>) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
-    WATCH.emit(Item::Decided { key: body.key, decisions: body.decisions }).await;
+    if LINK.current(body.link).await {
+        WATCH.emit(Item::Decided { key: body.key, decisions: body.decisions }).await;
+    }
     Ok(Json(json!({})))
 }
 
@@ -200,19 +214,21 @@ pub async fn decided(headers: HeaderMap, Json(body): Json<Decided>) -> Result<Js
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Run {
     /// The home agent's run began.
-    Begin { by_delivery: bool },
+    Begin { link: u64, by_delivery: bool },
     /// The home agent's run ended.
-    End,
+    End { link: u64 },
 }
 
 /// `POST /api/passport/run`: rule 7.
 pub async fn run(headers: HeaderMap, Json(body): Json<Run>) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
-    WATCH.emit(match body {
-        Run::Begin { by_delivery } => Item::Begin { by_delivery },
-        Run::End => Item::End,
-    })
-    .await;
+    let (link, item) = match body {
+        Run::Begin { link, by_delivery } => (link, Item::Begin { by_delivery }),
+        Run::End { link } => (link, Item::End),
+    };
+    if LINK.ran(link, matches!(item, Item::Begin { .. })).await {
+        WATCH.emit(item).await;
+    }
     Ok(Json(json!({})))
 }
 

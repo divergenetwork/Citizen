@@ -6,24 +6,31 @@
 //!
 //! 1. The watch ([`tool::watch`]) is opened at registration and read
 //!    for as long as it lasts. When it ends, or is refused, it is opened
-//!    again after [`EVERY`].
+//!    again after [`EVERY`]. Each watch begins with how the home agent's
+//!    runs stand.
 //! 2. **A run is open exactly while the home agent's is.** When the home
 //!    agent's run begins, the run open here, if any, is its mirror;
 //!    otherwise a run of the agent's own is asked for
 //!    ([`Client::autonomous`]), once until a run begins. When the home
 //!    agent's run ends, the run open here ends.
-//! 3. What the watch says goes to the run open here. With none open it
-//!    is held, at most [`HELD`] of it, the oldest let go, and a run of
-//!    the agent's own is asked for, as in rule 2; a decision's answer
-//!    with no run open is dropped: the run that waited for it is gone.
-//! 4. A run of the agent's own begins with what is held. Where nothing is
-//!    held and the home agent is not in a run, it ends at once.
+//! 3. What the watch says goes to the run open here. With none open, and
+//!    the home agent in a run, it is held, at most [`HELD`] of it, the
+//!    oldest let go, for the run asked for as in rule 2. **With the home
+//!    agent in no run, it is dropped**: nothing happens here outside the
+//!    home agent's runs. A decision's answer with no run open is dropped:
+//!    the run that waited for it is gone.
+//! 4. A run of the agent's own begins with what is held. Where the home
+//!    agent is not in a run, it ends at once.
 //! 5. What a run was handed and did not read, when it ends however it
-//!    ends, is held again, first; and where anything is held again, a
-//!    run is asked for ([`Taken`]).
+//!    ends, is held again, first, while the home agent is in a run; and
+//!    where anything is held again, a run is asked for ([`Taken`]).
 //! 6. The user parts of a message enqueued while a run is open are put
 //!    into that run ([`push`]), so they are logged in the run that took
 //!    the message.
+//! 7. **A link lost ends the run open, with an error**: the passport's
+//!    (`disconnected`), and the agent's own watch on its gateway. Either
+//!    way the home agent is not known to be in a run, and nothing held
+//!    is kept, until the watch says how its runs stand.
 //!
 //! [`Client::autonomous`]: diverge_sdk::container_proxy::inside::Client::autonomous
 
@@ -33,6 +40,7 @@ use std::time::Duration;
 use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::provider::endpoints::containers::agents::run::server::response::AgenticLoopChunk;
 use futures_util::StreamExt as _;
+use serde_json::json;
 use tokio::sync::{Mutex, MutexGuard, mpsc};
 
 use crate::convert::{self, Converted};
@@ -115,9 +123,15 @@ async fn hand(converted: Converted) {
         }
         Converted::End => {
             route.home = false;
+            route.held.clear();
             if let Some(current) = route.current.take() {
                 let _ = current.send(Handed::Ended);
             }
+            return;
+        }
+        // Rule 7.
+        Converted::Disconnected => {
+            lost(&mut route, "the citizen's passport disconnected: the connection to its home agent was lost");
             return;
         }
         Converted::Chunks(chunks) => Handed::Chunks(chunks),
@@ -127,8 +141,9 @@ async fn hand(converted: Converted) {
         let _ = current.send(handed);
         return;
     }
-    // A decision's answer outlives no run.
-    if matches!(handed, Handed::Fatal(_)) || is_answer(&handed) {
+    // Rule 3: nothing outside the home agent's runs, and a decision's
+    // answer outlives no run.
+    if !route.home || matches!(handed, Handed::Fatal(_)) || is_answer(&handed) {
         return;
     }
     if route.held.len() >= HELD {
@@ -152,9 +167,10 @@ pub async fn push(chunks: Vec<AgenticLoopChunk>) -> bool {
     }
 }
 
-/// Rule 2: a run of the agent's own, asked for where none was.
+/// Rule 2: a run of the agent's own, asked for where none was and the
+/// home agent is in one.
 async fn ask(mut route: MutexGuard<'_, Route>) {
-    if route.asked {
+    if route.asked || !route.home {
         return;
     }
     route.asked = true;
@@ -164,15 +180,19 @@ async fn ask(mut route: MutexGuard<'_, Route>) {
     }
 }
 
-/// Rule 1: the watch ended. The run open ends with it; nothing held
-/// outlives it.
-async fn ended() {
-    let mut route = ROUTE.lock().await;
+/// Rule 7: a link lost. The run open ends with an error; nothing held
+/// outlives it, and the home agent is not known to be in a run.
+fn lost(route: &mut Route, why: &str) {
     route.held.clear();
     route.home = false;
     if let Some(current) = route.current.take() {
-        let _ = current.send(Handed::Ended);
+        let _ = current.send(Handed::Fatal(convert::notification(json!({ "kind": "disconnected", "error": why }), true)));
     }
+}
+
+/// Rules 1 and 7: the watch ended.
+async fn ended() {
+    lost(&mut *ROUTE.lock().await, "the citizen lost its gateway: the connection to it was lost");
 }
 
 /// A run of the agent's, begun, of its own where `autonomous`: where it
@@ -183,7 +203,7 @@ pub async fn begin(autonomous: bool) -> Option<Taken> {
         return None;
     }
     let (current, handed) = mpsc::unbounded_channel();
-    let quiet = route.held.is_empty() && !route.home;
+    let quiet = !route.home;
     for held in route.held.drain(..) {
         let _ = current.send(held);
     }
@@ -229,6 +249,10 @@ impl Drop for Taken {
         }
         tokio::spawn(async move {
             let mut route = ROUTE.lock().await;
+            // Rule 3: nothing is kept outside the home agent's runs.
+            if !route.home {
+                return;
+            }
             for handed in unread.into_iter().rev() {
                 route.held.push_front(handed);
             }
