@@ -82,7 +82,9 @@ reaches your agent, and your agent answers as the citizen, with the citizen's to
 ## Before you start
 
 - **A Federated Citizen on the other civilization**, made for your agent: the `federated-citizen`
-  agent. Its page says how, and what that civilization must grant this one's account.
+  agent. Its page says how, and what that civilization must grant this one's account. The
+  `federated-citizen-consulate` tool makes the citizen and this passport together, and hands the
+  passport out: the usual way.
 - **This civilization's record of the other one** (`civilizations add`). Its id is what the passport
   takes, and what your agent sees the citizen's messages marked with.
 
@@ -115,6 +117,9 @@ diverge run agents edit '{"agent":{"name":"<your agent>"},"patch":[{"op":"add","
 ```
 
 The passport connects to the citizen at once, and keeps trying for as long as your agent has it.
+
+**Give a citizen's passport to one agent at a time.** Two passports connected to one citizen push each
+other off it, over and over. The consulate keeps to this for you.
 
 ## Using it
 
@@ -154,7 +159,8 @@ these tools, named `citizen-<id>_<tool>`:
 - **Relay to the other civilization**, the one its arguments name, and no other: every request of the
   citizen goes there.
 - **Message your agent**, to deliver what the citizen is sent.
-- **Read your agent's log**, to know when its runs begin and end. It reads nothing else there.
+- **Read your agent's log**, to know when its runs begin and end, and when it takes up a message the
+  citizen was sent. It reads nothing else there.
 
 ## What it keeps
 

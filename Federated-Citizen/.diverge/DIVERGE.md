@@ -107,7 +107,8 @@ diverge run accounts edit '{"account":{"issuer":"<issuer>","subject":"<the home 
   "patch":[{"op":"add","path":"/roles/-","value":"citizen-of-<home>"}]}'
 ```
 
-Any account given those grants can do what the passport does. Give them only to the home civilization's.
+Any account given those grants can act as the passport, and disturb the citizen. Give them only to the
+home civilization's.
 
 ## Using it
 
@@ -127,7 +128,7 @@ answers as the citizen with its passport's tools.
 | it fails with | because |
 |---|---|
 | `not_connected` | the passport is not connected to the citizen now |
-| `not_carried` | the connection broke while the message was on its way |
+| `not_carried` | the connection broke while the message was on its way. It may still have reached your agent: sending it again may send it twice |
 | `not_delivered` | the passport could not message your agent |
 
 - **A structured decision** is answered with your agent's own answer, and the citizen's run for it lasts

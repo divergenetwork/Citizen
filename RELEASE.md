@@ -17,6 +17,21 @@ Nothing is built or signed on your own machine. You need write access to this re
 
 Some images name another by its digest, so they are released in order: see [Pinned digests](#pinned-digests).
 
+## An image's first release
+
+An image's first release needs its registry repository, public, with this GitHub repository as its trusted publisher. The namespace's owner sets that up once, before the first run; without it the run fails at its first job.
+
+The External Citizen's images were released up to 1.0.5 under their old names, `diverge/citizen` and `diverge/citizen-gateway`. `diverge/external-citizen` and `diverge/external-citizen-gateway` are new repositories, as are all four Federated Citizen ones.
+
+## Releasing everything
+
+In this order, writing each pinned digest between the two releases of its pair:
+
+1. `external-citizen-gateway`, then `external-citizen`.
+2. `federated-citizen-gateway`, then `federated-citizen`.
+3. `federated-citizen-passport`, which names no image, at any point before the consulate.
+4. `federated-citizen-consulate`, last.
+
 ## A version
 
 1. **Raise `version`** in the `Cargo.toml` of each image to be released. A version is never released twice for different code: a change is a new version.

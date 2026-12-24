@@ -32,8 +32,8 @@ that allows:
 - `api` over this gateway;
 - `get` over the Federated Citizen agent, which is how the passport finds the gateway.
 
-Any account those grants reach can use the gateway as the passport does. Give them only to the account
-of the civilization the citizen comes from.
+Any account those grants reach can act as the passport, and disturb the citizen. Give them only to the
+account of the civilization the citizen comes from.
 
 ## What it keeps
 
