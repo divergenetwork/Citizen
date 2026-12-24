@@ -88,3 +88,15 @@ async fn serve() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;
     axum::serve(listener, app).await.map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod page {
+    /// The page is a document the registry takes, as the SDK reads it.
+    #[test]
+    fn the_page_is_a_document() {
+        let page = include_str!("../.diverge/DIVERGE.md");
+        if let Err(error) = diverge_sdk::shared::containers::info::Document::parse(page, false) {
+            panic!("the page is not a document: {error:?}");
+        }
+    }
+}

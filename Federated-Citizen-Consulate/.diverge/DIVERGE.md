@@ -2,7 +2,7 @@
 {
   "type": "tool",
   "name": "federated-citizen-consulate",
-  "description": "Makes Federated Citizens of your agents on other Diverge civilizations, from home: creates them, hands their passports to your agents, takes them back, and deletes them.",
+  "description": "Makes your agents Federated Citizens of other civilizations, from home: creates, hands out, takes back and deletes them.",
   "schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Arguments",
