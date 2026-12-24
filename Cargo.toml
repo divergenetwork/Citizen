@@ -3,7 +3,7 @@
 # Diverge, and the gateway it reaches Diverge through.
 [workspace]
 resolver = "3"
-members = ["External-Citizen", "External-Citizen-Gateway", "Federated-Citizen", "Federated-Citizen-Gateway", "Federated-Citizen-Passport"]
+members = ["External-Citizen", "External-Citizen-Gateway", "Federated-Citizen", "Federated-Citizen-Consulate", "Federated-Citizen-Gateway", "Federated-Citizen-Passport"]
 
 [workspace.package]
 edition = "2024"

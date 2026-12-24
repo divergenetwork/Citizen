@@ -1,0 +1,33 @@
+# The image `federated-citizen-consulate`: the tool an administrator makes,
+# keeps and hands out Federated Citizens with, from home.
+[package]
+name = "federated-citizen-consulate"
+publish = false
+# The image's version: what a release tags it with.
+version = "1.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "federated-citizen-consulate"
+path = "src/main.rs"
+
+[dependencies]
+# The container's contract with the proxy beside it, and the civilization's
+# requests: its own, and those relayed to the citizens' civilizations.
+diverge-sdk = { workspace = true }
+# The program's door: an HTTP server on the loopback the proxy dials.
+axum = { workspace = true }
+# A list's answers, as a stream.
+futures-util = { workspace = true }
+# The MCP server the consulate's tools are served by.
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+# `--schema` states the arguments'; the tools state theirs.
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The record of the citizens, in the consulate's own database.
+sqlx = { workspace = true }
+tokio = { workspace = true }

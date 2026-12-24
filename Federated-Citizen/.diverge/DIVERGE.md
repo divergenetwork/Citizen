@@ -72,7 +72,8 @@ whatever began it, and ends when your agent's run ends.
 
 ## Setting it up
 
-On this civilization, make the citizen:
+From home, the `federated-citizen-consulate` tool does all of this, and the passport too: its page says
+what this civilization must allow the home one. By hand, on this civilization, make the citizen:
 
 ```bash
 TEMPLATE="$(diverge run agents templates create --jq '.created // .exists' '{

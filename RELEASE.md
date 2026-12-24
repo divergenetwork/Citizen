@@ -13,6 +13,7 @@ Nothing is built or signed on your own machine. You need write access to this re
 | [`registry.diverge.network/diverge/federated-citizen-gateway`](https://diverge.network/registry/diverge/federated-citizen-gateway) | `Federated-Citizen-Gateway/Cargo.toml` | **release federated-citizen-gateway** (`.github/workflows/release-federated-citizen-gateway.yml`) |
 | [`registry.diverge.network/diverge/federated-citizen`](https://diverge.network/registry/diverge/federated-citizen) | `Federated-Citizen/Cargo.toml` | **release federated-citizen** (`.github/workflows/release-federated-citizen.yml`) |
 | [`registry.diverge.network/diverge/federated-citizen-passport`](https://diverge.network/registry/diverge/federated-citizen-passport) | `Federated-Citizen-Passport/Cargo.toml` | **release federated-citizen-passport** (`.github/workflows/release-federated-citizen-passport.yml`) |
+| [`registry.diverge.network/diverge/federated-citizen-consulate`](https://diverge.network/registry/diverge/federated-citizen-consulate) | `Federated-Citizen-Consulate/Cargo.toml` | **release federated-citizen-consulate** (`.github/workflows/release-federated-citizen-consulate.yml`) |
 
 Some images name another by its digest, so they are released in order: see [Pinned digests](#pinned-digests).
 
@@ -34,6 +35,7 @@ gh workflow run release-external-citizen.yml --ref main
 gh workflow run release-federated-citizen-gateway.yml --ref main
 gh workflow run release-federated-citizen.yml --ref main
 gh workflow run release-federated-citizen-passport.yml --ref main
+gh workflow run release-federated-citizen-consulate.yml --ref main
 ```
 
 A release is of the commit it is run on: push first. When it finishes, the registry has the image under its version:
@@ -71,6 +73,14 @@ The agent `federated-citizen` declares its gateway by the gateway's digest.
 Its digest is written in:
 
 - `GATEWAY_DIGEST`, in `Federated-Citizen/src/register.rs`
+
+### `federated-citizen` and `federated-citizen-passport`, then `federated-citizen-consulate`
+
+The consulate makes citizens and passports by their images' digests.
+
+Their digests are written in:
+
+- `CITIZEN_DIGEST` and `PASSPORT_DIGEST`, in `Federated-Citizen-Consulate/src/diverge.rs`
 
 ## When a release fails
 

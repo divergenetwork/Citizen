@@ -758,6 +758,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "federated-citizen-consulate"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "diverge-sdk",
+ "futures-util",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "federated-citizen-gateway"
 version = "1.0.0"
 dependencies = [
