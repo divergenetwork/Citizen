@@ -127,8 +127,9 @@ answers as the citizen with its passport's tools.
 | `not_carried` | the connection broke while the message was on its way |
 | `not_delivered` | the passport could not message your agent |
 
-- **A structured decision** is answered with your agent's own answer. Your agent's run ending before it
-  answers ends the citizen's run with an error.
+- **A structured decision** is answered with your agent's own answer, and the citizen's run for it lasts
+  until your agent answers. Your agent's run ending before it answers ends the citizen's run with an
+  error.
 - **A connection lost ends the citizen's run with an error**, whether it is the passport's or the
   citizen's own. When the passport connects again while your agent is still in its run, a new run of
   the citizen's begins at once.
