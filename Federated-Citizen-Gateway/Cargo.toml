@@ -1,0 +1,33 @@
+# The image `federated-citizen-gateway`: the tool a Federated Citizen's
+# passport reaches it through, from the citizen's home civilization, by
+# relay.
+[package]
+name = "federated-citizen-gateway"
+publish = false
+# The image's version: what a release tags it with.
+version = "1.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "federated-citizen-gateway"
+path = "src/main.rs"
+
+[dependencies]
+# The container's contract with the proxy beside it, the civilization's
+# requests, and the caller the civilization attests.
+diverge-sdk = { workspace = true }
+# The streams the API answers with.
+async-stream = { workspace = true }
+# The program's doors: an HTTP server on the loopback the proxy dials.
+axum = { workspace = true }
+futures-util = { workspace = true }
+# The civilization's MCP server, and the citizen's tools reached as it.
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+# `--schema` states the arguments'.
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
