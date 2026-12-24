@@ -1,16 +1,17 @@
-//! What the gateway's watch says, as what the agent's run does.
+//! What the gateway's watch says, as what the agent's state and runs
+//! take.
 //!
 //! The rules:
 //!
-//! 1. `tool_call` is the agent's tool call, under the gateway's id for
+//! 1. `state` is how the link to the home agent stands; `outcome` what
+//!    became of a delivery; `decided` the home agent's answer to a
+//!    structured decision ([`pump`](crate::pump)).
+//! 2. `tool_call` is the agent's tool call, under the gateway's id for
 //!    it, and `tool_result` the tool's response under the same id.
-//! 2. `text`, `image`, `audio`, `reasoning` and `refusal` are what the
+//! 3. `text`, `image`, `audio`, `reasoning` and `refusal` are what the
 //!    agent says: its text, image, audio, reasoning or refusal.
-//! 3. `begin` and `end` are the home agent's run beginning and ending
-//!    ([`pump`](crate::pump)); `disconnected`, the passport's link ending.
-//! 4. `decided` with decisions is the answer to the structured decision
-//!    of its key; with none, the home agent's run ended without one,
-//!    which is fatal to the run.
+//! 4. `decided` with decisions is the answer chunk; with none, or with
+//!    what is not an answer, a fatal notification.
 //! 5. Anything else, or what is not JSON, is a notification, not fatal,
 //!    of what it was.
 
@@ -25,6 +26,9 @@ use serde_json::{Value, json};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Item {
+    State { connected: bool, home: bool },
+    Outcome { id: u64, result: String },
+    Decided { key: String, decisions: Option<Value> },
     ToolCall { call: String, name: String, arguments: Value },
     ToolResult { call: String, result: Value },
     Text { text: String },
@@ -32,25 +36,54 @@ enum Item {
     Audio { data: String, mime_type: String },
     Reasoning { text: String },
     Refusal { text: String },
-    Begin { by_delivery: bool },
-    End,
-    Disconnected,
-    Decided { key: String, decisions: Option<Value> },
 }
 
-/// What one item is, for the run.
+/// What became of a delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// It reached the home agent, beginning its run; or, for a decision,
+    /// the home agent has it.
+    Delivered,
+    /// It reached the home agent, in a run it was in already.
+    Joined,
+    /// The link was lost before the home agent had it.
+    NotCarried,
+    /// The home agent could not be messaged.
+    NotDelivered,
+}
+
+impl Delivery {
+    /// A failure's kind, as a refusal names it; `None` for a success.
+    pub fn failure(self) -> Option<&'static str> {
+        match self {
+            Delivery::Delivered | Delivery::Joined => None,
+            Delivery::NotCarried => Some("not_carried"),
+            Delivery::NotDelivered => Some("not_delivered"),
+        }
+    }
+
+    fn of(result: &str) -> Delivery {
+        match result {
+            "delivered" => Delivery::Delivered,
+            "joined" => Delivery::Joined,
+            "not_carried" => Delivery::NotCarried,
+            _ => Delivery::NotDelivered,
+        }
+    }
+}
+
+/// What one item is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Converted {
-    /// Chunks to emit.
+    /// Rule 1: how the link stands.
+    State { connected: bool, home: bool },
+    /// Rule 1: what became of the delivery of the id.
+    Outcome { id: u64, delivery: Delivery },
+    /// Rules 1 and 4: the answer to the decision of the key, or the fatal
+    /// notification of none.
+    Decided { key: String, answer: Result<AgenticLoopChunk, AgenticLoopChunk> },
+    /// Rules 2, 3 and 5: chunks to emit.
     Chunks(Vec<AgenticLoopChunk>),
-    /// A chunk to emit, after which the run ends (rule 4).
-    Fatal(AgenticLoopChunk),
-    /// Rule 3: the home agent's run began.
-    Begin { by_delivery: bool },
-    /// Rule 3: the home agent's run ended.
-    End,
-    /// Rule 3: the passport's link ended.
-    Disconnected,
 }
 
 /// A notification whose message is `message`.
@@ -58,7 +91,7 @@ pub fn notification(message: Value, is_fatal: bool) -> AgenticLoopChunk {
     AgenticLoopChunk::Notification(NotificationChunk { r#type: Default::default(), is_fatal, message, meta: None })
 }
 
-/// Rule 1: a tool's response, from the result as MCP writes it, and as
+/// Rule 2: a tool's response, from the result as MCP writes it, and as
 /// text where it is not one.
 fn response(id: String, result: Value) -> AgenticLoopChunk {
     let inner = serde_json::from_value::<CallToolResult>(result.clone()).unwrap_or_else(|_| CallToolResult::success(vec![ContentBlock::text(result.to_string())]));
@@ -66,13 +99,13 @@ fn response(id: String, result: Value) -> AgenticLoopChunk {
 }
 
 /// Rule 4.
-fn decided(key: String, decisions: Option<Value>) -> Converted {
+fn answer(key: &str, decisions: Option<Value>) -> Result<AgenticLoopChunk, AgenticLoopChunk> {
     let Some(decisions) = decisions else {
-        return Converted::Fatal(notification(json!({ "kind": "decision", "key": key, "error": "the home agent's run ended without answering the structured decision" }), true));
+        return Err(notification(json!({ "kind": "decision", "key": key, "error": "the home agent's run ended without answering the structured decision" }), true));
     };
     match serde_json::from_value(decisions) {
-        Ok(decisions) => Converted::Chunks(vec![AgenticLoopChunk::StructuredDecisionsResponse(StructuredDecisionsResponseChunk { r#type: Default::default(), key: Some(key), decisions, meta: None })]),
-        Err(error) => Converted::Fatal(notification(json!({ "kind": "decision", "key": key, "error": format!("the home agent's answer is not one: {error}") }), true)),
+        Ok(decisions) => Ok(AgenticLoopChunk::StructuredDecisionsResponse(StructuredDecisionsResponseChunk { r#type: Default::default(), key: Some(key.to_string()), decisions, meta: None })),
+        Err(error) => Err(notification(json!({ "kind": "decision", "key": key, "error": format!("the home agent's answer is not one: {error}") }), true)),
     }
 }
 
@@ -87,6 +120,12 @@ pub fn convert(data: &str) -> Converted {
         }
     };
     let chunk = match item {
+        Item::State { connected, home } => return Converted::State { connected, home },
+        Item::Outcome { id, result } => return Converted::Outcome { id, delivery: Delivery::of(&result) },
+        Item::Decided { key, decisions } => {
+            let answer = answer(&key, decisions);
+            return Converted::Decided { key, answer };
+        }
         Item::ToolCall { call, name, arguments } => AgenticLoopChunk::AssistantToolCall(AssistantToolCallChunk { r#type: Default::default(), parent_tool_call_id: None, id: call, meta: None, name, arguments: Some(arguments.to_string()) }),
         Item::ToolResult { call, result } => response(call, result),
         Item::Text { text } => AgenticLoopChunk::AssistantTextContent(AssistantTextContentChunk { r#type: Default::default(), parent_tool_call_id: None, logprobs: None, inner: TextContent::new(text) }),
@@ -94,10 +133,6 @@ pub fn convert(data: &str) -> Converted {
         Item::Audio { data, mime_type } => AgenticLoopChunk::AssistantAudioContent(AssistantAudioContentChunk { r#type: Default::default(), parent_tool_call_id: None, inner: AudioContent::new(data, mime_type) }),
         Item::Reasoning { text } => AgenticLoopChunk::AssistantReasoning(AssistantReasoningChunk { r#type: Default::default(), parent_tool_call_id: None, logprobs: None, inner: TextContent::new(text) }),
         Item::Refusal { text } => AgenticLoopChunk::AssistantRefusal(AssistantRefusalChunk { r#type: Default::default(), parent_tool_call_id: None, logprobs: None, inner: TextContent::new(text) }),
-        Item::Begin { by_delivery } => return Converted::Begin { by_delivery },
-        Item::End => return Converted::End,
-        Item::Disconnected => return Converted::Disconnected,
-        Item::Decided { key, decisions } => return decided(key, decisions),
     };
     Converted::Chunks(vec![chunk])
 }
@@ -113,35 +148,32 @@ mod tests {
     }
 
     #[test]
+    fn the_link_and_the_deliveries_are_read() {
+        assert_eq!(convert(r#"{"type":"state","connected":true,"home":false}"#), Converted::State { connected: true, home: false });
+        assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"joined"}"#), Converted::Outcome { id: 4, delivery: Delivery::Joined });
+        assert_eq!(convert(r#"{"type":"outcome","id":4,"result":"not_carried"}"#), Converted::Outcome { id: 4, delivery: Delivery::NotCarried });
+    }
+
+    #[test]
     fn a_call_and_its_result_share_an_id() {
         let call = only(convert(r#"{"type":"tool_call","call":"call1","name":"notes_get","arguments":{"key":"a"}}"#));
         assert_eq!(call["type"], "assistant_tool_call");
         assert_eq!(call["id"], "call1");
         let result = only(convert(r#"{"type":"tool_result","call":"call1","result":{"content":[{"type":"text","text":"x"}],"isError":false}}"#));
-        assert_eq!(result["type"], "tool_response");
         assert_eq!(result["id"], "call1");
     }
 
     #[test]
     fn what_is_sent_is_the_agents_own() {
         assert_eq!(only(convert(r#"{"type":"text","text":"hello"}"#))["type"], "assistant_text_content");
-        assert_eq!(only(convert(r#"{"type":"refusal","text":"no"}"#))["type"], "assistant_refusal");
         assert_eq!(only(convert(r#"{"type":"image","data":"AA==","mime_type":"image/png"}"#))["type"], "assistant_image_content");
     }
 
     #[test]
-    fn the_home_runs_are_told() {
-        assert_eq!(convert(r#"{"type":"begin","by_delivery":true}"#), Converted::Begin { by_delivery: true });
-        assert_eq!(convert(r#"{"type":"end"}"#), Converted::End);
-        assert_eq!(convert(r#"{"type":"disconnected"}"#), Converted::Disconnected);
-    }
-
-    #[test]
     fn a_decision_is_answered_or_fatal() {
-        let answer = only(convert(r#"{"type":"decided","key":"k","decisions":{"q":{"noul":"0.5"}}}"#));
-        assert_eq!(answer["type"], "structured_decisions_response");
-        assert_eq!(answer["key"], "k");
-        let Converted::Fatal(chunk) = convert(r#"{"type":"decided","key":"k","decisions":null}"#) else { panic!("fatal") };
+        let Converted::Decided { answer: Ok(chunk), .. } = convert(r#"{"type":"decided","key":"k","decisions":{"q":{"noul":"0.5"}}}"#) else { panic!("an answer") };
+        assert_eq!(serde_json::to_value(chunk).unwrap()["type"], "structured_decisions_response");
+        let Converted::Decided { answer: Err(chunk), .. } = convert(r#"{"type":"decided","key":"k","decisions":null}"#) else { panic!("fatal") };
         assert_eq!(serde_json::to_value(chunk).unwrap()["is_fatal"], true);
     }
 

@@ -8,8 +8,8 @@
 //! 2. **The watch** ([`watch`]) is a stream of server-sent events, read
 //!    for as long as it lasts ([`pump`](crate::pump)).
 //! 3. **A delivery** ([`deliver`], [`decide`]) hands the gateway what the
-//!    agent was sent, for its passport, and is answered once the passport
-//!    has delivered it, or with why not.
+//!    agent was sent, for its passport, and is answered at once with the
+//!    delivery's id: what became of it comes on the watch.
 //! 4. An answer that is not `200` is a refusal, with its status and its
 //!    JSON reason. A gateway that cannot be reached at all is a refusal
 //!    too, with why.
@@ -129,14 +129,20 @@ pub async fn watch() -> Result<api::client::execute::ExecuteStream, Refused> {
     post("/api/watch", b"{}".to_vec()).await
 }
 
-/// Rule 3: `messages` delivered to the passport.
-pub async fn deliver(messages: &[Message]) -> Result<(), Refused> {
-    post("/api/deliver", json!({ "messages": messages }).to_string().into_bytes()).await.map(|_| ())
+/// Rule 3: the delivery's id, from its answer.
+async fn id(mut answers: api::client::execute::ExecuteStream) -> Result<u64, Refused> {
+    let answer = whole(&mut answers).await;
+    answer.get("id").and_then(Value::as_u64).ok_or_else(|| Refused::Unreached(format!("the gateway answered no delivery: {answer}")))
 }
 
-/// Rule 3: a structured decision delivered to the passport; its answer
-/// comes later, on the watch.
-pub async fn decide(decision: &Decision) -> Result<(), Refused> {
+/// Rule 3: `messages` delivered to the passport; the delivery's id.
+pub async fn deliver(messages: &[Message]) -> Result<u64, Refused> {
+    id(post("/api/deliver", json!({ "messages": messages }).to_string().into_bytes()).await?).await
+}
+
+/// Rule 3: a structured decision delivered to the passport; the
+/// delivery's id. Its answer comes later, on the watch.
+pub async fn decide(decision: &Decision) -> Result<u64, Refused> {
     let body = serde_json::to_vec(decision).map_err(|error| Refused::Unreached(error.to_string()))?;
-    post("/api/decide", body).await.map(|_| ())
+    id(post("/api/decide", body).await?).await
 }
