@@ -20,8 +20,9 @@
 //! 4. `POST /api/passport/messages`: the link, a stream of deliveries as
 //!    server-sent events, its number first. While it is open, the
 //!    passport is connected.
-//! 5. `POST /api/passport/outcome`, `{"link":…,"id":…,"outcome":"delivered" |
-//!    "finished" | "not_delivered"}`; `POST /api/passport/decided`,
+//! 5. `POST /api/passport/outcome`, `{"link":…,"id":…,"outcome":"accepted" |
+//!    "not_delivered"}`; `POST /api/passport/placed`,
+//!    `{"link":…,"id":…,"going":…}`; `POST /api/passport/decided`,
 //!    `{"link":…,"key":…,"decisions":{…} | null}`; and `POST
 //!    /api/passport/run`, `{"link":…,"running":…}`: what the passport
 //!    reports. A report by a link not open, of a delivery or a decision
@@ -219,6 +220,22 @@ pub struct Answered {
 pub async fn outcome(headers: HeaderMap, Json(body): Json<Answered>) -> Result<Json<Value>, Refusal> {
     passport(&headers)?;
     LINK.outcome(body.link, body.id, body.outcome, &WATCH).await;
+    Ok(Json(json!({})))
+}
+
+/// What `POST /api/passport/placed` takes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placed {
+    link: u64,
+    id: u64,
+    going: bool,
+}
+
+/// `POST /api/passport/placed`: rule 4.
+pub async fn placed(headers: HeaderMap, Json(body): Json<Placed>) -> Result<Json<Value>, Refusal> {
+    passport(&headers)?;
+    LINK.placed(body.link, body.id, body.going, &WATCH).await;
     Ok(Json(json!({})))
 }
 

@@ -77,9 +77,12 @@ pub enum Item {
     /// whether, as it last said, the home agent is in a run; and the
     /// number of the watch it is told on.
     State { connected: bool, home: bool, watch: u64 },
-    /// What became of the delivery of the id: `delivered`, `joined`,
-    /// `not_carried` or `not_delivered` ([`link`](crate::link)).
+    /// What became of the delivery of the id: `accepted`, `not_carried` or
+    /// `not_delivered` ([`link`](crate::link)).
     Outcome { id: u64, result: String },
+    /// Where the accepted chat of the id was placed: whether the home
+    /// agent's run it is in is still going.
+    Placed { id: u64, going: bool },
     /// The home agent's answer to the structured decision of the key: its
     /// decisions, as a run's response chunk writes them; or none, where
     /// its run ended without one.

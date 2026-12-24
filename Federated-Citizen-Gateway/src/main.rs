@@ -73,6 +73,7 @@ async fn serve() -> Result<(), String> {
         .route("/api/emitted", post(api::emitted))
         .route("/api/passport/messages", post(api::messages))
         .route("/api/passport/outcome", post(api::outcome))
+        .route("/api/passport/placed", post(api::placed))
         .route("/api/passport/decided", post(api::decided))
         .route("/api/passport/run", post(api::run))
         .route("/api/passport/notifications", post(api::notifications))

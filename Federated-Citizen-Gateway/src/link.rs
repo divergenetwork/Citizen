@@ -11,8 +11,8 @@
 //!    and a report by any link but the open one is ignored.
 //! 3. **What is known of the home agent is the open link's alone**:
 //!    `{connected, home}`, the deliveries waiting for their outcome, the
-//!    structured decisions waiting for their answer, and the emission
-//!    waiting for the agent. A link that ends, or is replaced, takes all
+//!    chats accepted and waiting to be placed, the structured decisions
+//!    waiting for their answer, and the emission waiting for the agent. A link that ends, or is replaced, takes all
 //!    of it with it: the state is `{false, false}`, each delivery still
 //!    waiting is `not_carried`, each decision waiting is forgotten, and
 //!    the emission fails.
@@ -33,7 +33,7 @@
 //!    was handed to ends or is replaced, or the link ends. At most one is
 //!    outstanding; another meanwhile is refused.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
 use diverge_sdk::shared::containers::structured_decisions::Decision;
@@ -59,11 +59,8 @@ pub enum Delivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// It is in a run the home agent is still in; or, for a decision,
-    /// the home agent has it.
-    Delivered,
-    /// It reached the home agent, in a run that has ended already.
-    Finished,
+    /// The home agent's program accepted it.
+    Accepted,
     /// The home agent could not be messaged.
     NotDelivered,
 }
@@ -71,8 +68,7 @@ pub enum Outcome {
 impl Outcome {
     fn result(self) -> &'static str {
         match self {
-            Outcome::Delivered => "delivered",
-            Outcome::Finished => "finished",
+            Outcome::Accepted => "accepted",
             Outcome::NotDelivered => "not_delivered",
         }
     }
@@ -133,8 +129,11 @@ struct Inner {
     emissions: u64,
     /// Rule 3: whether the home agent is in a run, as the open link says.
     home: bool,
-    /// Rule 3: the deliveries waiting for their outcome.
-    waiting: HashSet<u64>,
+    /// Rule 3: the deliveries waiting for their outcome, and whether each
+    /// is a chat.
+    waiting: HashMap<u64, bool>,
+    /// Rule 3: the chats accepted and waiting to be placed.
+    placing: HashSet<u64>,
     /// Rule 3: the structured decisions waiting for their answer, by key.
     deciding: HashSet<String>,
     /// Rule 6.
@@ -176,8 +175,9 @@ async fn forgotten(inner: &mut Inner, watch: &Watch) {
     inner.open = None;
     inner.home = false;
     inner.deciding.clear();
+    inner.placing.clear();
     inner.fail_emission(|_| true);
-    let mut waiting: Vec<u64> = inner.waiting.drain().collect();
+    let mut waiting: Vec<u64> = inner.waiting.drain().map(|(id, _)| id).collect();
     waiting.sort_unstable();
     for id in waiting {
         watch.emit(Item::Outcome { id, result: "not_carried".to_string() }).await;
@@ -252,7 +252,7 @@ impl Link {
         if sender.send(delivery).is_err() {
             return Err(Stale::NotConnected);
         }
-        inner.waiting.insert(id);
+        inner.waiting.insert(id, key.is_none());
         if let Some(key) = key {
             inner.deciding.insert(key);
         }
@@ -311,8 +311,22 @@ impl Link {
     /// Rules 2 and 4: the passport's report of a delivery's outcome.
     pub async fn outcome(&self, link: u64, id: u64, outcome: Outcome, watch: &Watch) {
         let mut inner = self.inner.lock().await;
-        if is_open(&inner, link) && inner.waiting.remove(&id) {
-            watch.emit(Item::Outcome { id, result: outcome.result().to_string() }).await;
+        if !is_open(&inner, link) {
+            return;
+        }
+        let Some(chat) = inner.waiting.remove(&id) else { return };
+        if chat && outcome == Outcome::Accepted {
+            inner.placing.insert(id);
+        }
+        watch.emit(Item::Outcome { id, result: outcome.result().to_string() }).await;
+    }
+
+    /// Rules 2 and 4: the passport's report of where an accepted chat was
+    /// placed: whether the home agent's run it is in is still going.
+    pub async fn placed(&self, link: u64, id: u64, going: bool, watch: &Watch) {
+        let mut inner = self.inner.lock().await;
+        if is_open(&inner, link) && inner.placing.remove(&id) {
+            watch.emit(Item::Placed { id, going }).await;
         }
     }
 
@@ -375,10 +389,18 @@ mod tests {
         let (number, mut deliveries) = link.open(&watch).await;
         assert_eq!(deliveries.recv().await, Some(Delivery::Hello { link: number }));
         let id = link.deliver(by, &watch, chat).await.unwrap();
-        link.outcome(number + 1, id, Outcome::Delivered, &watch).await;
-        link.outcome(number, id, Outcome::Finished, &watch).await;
-        link.outcome(number, id, Outcome::Delivered, &watch).await;
-        assert_eq!(told(&mut items), vec![state(false, false, by), state(true, false, by), Item::Outcome { id, result: "finished".into() }]);
+        link.outcome(number + 1, id, Outcome::Accepted, &watch).await;
+        link.placed(number, id, true, &watch).await;
+        link.outcome(number, id, Outcome::Accepted, &watch).await;
+        link.outcome(number, id, Outcome::NotDelivered, &watch).await;
+        link.placed(number + 1, id, true, &watch).await;
+        link.placed(number, id, false, &watch).await;
+        link.placed(number, id, true, &watch).await;
+        assert_eq!(
+            told(&mut items),
+            vec![state(false, false, by), state(true, false, by), Item::Outcome { id, result: "accepted".into() }, Item::Placed { id, going: false }],
+            "placed only once accepted, once, and by the open link"
+        );
     }
 
     #[tokio::test]
