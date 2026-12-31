@@ -54,11 +54,11 @@ they work together through Diverge like any other agents.
 
 Two templates, in this order.
 
-**1. The gateway's**, a tool template: where your agent connects, and whom it asks to connect one.
+**1. The gateway's**, version 1.0.7, a tool template: where your agent connects, and whom it asks to connect one.
 
 ```json
 {
-  "image": {"digest": "sha256:<the digest of external-citizen-gateway>",
+  "image": {"digest": "sha256:0826cd72d070126398fdbd28fc66865e1235249af58736455eb7d916c5d0db94",
             "references": [{"registry": "registry.diverge.network", "name": "diverge/external-citizen-gateway"}]},
   "extra_memory": 0,
   "extra_disk": 0,

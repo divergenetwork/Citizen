@@ -25,8 +25,9 @@ The External Citizen's images were released up to 1.0.5 under their old names, `
 
 ## Releasing everything
 
-1. `external-citizen-gateway`, `external-citizen`, `federated-citizen-gateway`, `federated-citizen` and `federated-citizen-passport`, in any order.
-2. `federated-citizen-consulate`, last, once the digests of the last three are written in it.
+1. `external-citizen-gateway`, `federated-citizen-gateway` and `federated-citizen-passport`, in any order.
+2. `external-citizen` and `federated-citizen`, once each gateway's digest and version are written in its citizen's page, `External-Citizen/.diverge/DIVERGE.md` and `Federated-Citizen/.diverge/DIVERGE.md`.
+3. `federated-citizen-consulate`, last, once the digests of the three other federated images are written in it.
 
 ## A version
 

@@ -81,11 +81,11 @@ whatever began it, and ends when your agent's run ends.
 From home, the `federated-citizen-consulate` tool makes all of this, and the passport too: the usual way.
 By hand, two templates on this civilization, in this order.
 
-**1. The gateway's**, a tool template:
+**1. The gateway's**, version 1.0.1, a tool template:
 
 ```json
 {
-  "image": {"digest": "sha256:<the digest of federated-citizen-gateway>",
+  "image": {"digest": "sha256:a41f0f5020fef7a2f88725e6ba088ea90a431653e8bfb219ad5b8776e3ff42af",
             "references": [{"registry": "registry.diverge.network", "name": "diverge/federated-citizen-gateway"}]},
   "extra_memory": 0,
   "extra_disk": 0,
