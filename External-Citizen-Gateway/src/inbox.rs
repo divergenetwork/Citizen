@@ -42,7 +42,7 @@ struct Arrival {
 }
 
 /// What the lock holds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Inner {
     /// The open waits, longest first.
     waiters: VecDeque<(u64, oneshot::Sender<Stored>)>,
@@ -100,8 +100,8 @@ pub fn notice(count: usize) -> String {
 
 impl Inbox {
     /// An inbox over `store`, with nothing waiting.
-    pub fn new(store: &'static Store) -> Self {
-        Inbox { store, inner: Mutex::new(Inner::default()) }
+    pub const fn new(store: &'static Store) -> Self {
+        Inbox { store, inner: Mutex::const_new(Inner { waiters: VecDeque::new(), next_waiter: 0, newest: 0, arrivals: BTreeMap::new() }) }
     }
 
     /// Rules 1 and 2: messages arrived, each its key and its content.

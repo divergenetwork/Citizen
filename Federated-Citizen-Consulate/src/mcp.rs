@@ -10,9 +10,12 @@
 //!    so no two interleave.
 //! 3. An answer is the call's structured result; a failure is its error
 //!    result, in words.
+//! 4. **What changes something takes a `justification`**, which every
+//!    request made for it carries ([`why`]).
 
 use std::sync::Arc;
 
+use diverge_sdk::civilization::authorizer::Authorizer;
 use diverge_sdk::civilization::endpoints::civilizations::CivilizationId;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool};
 use rmcp::service::RequestContext;
@@ -24,10 +27,11 @@ use tokio::sync::Mutex;
 
 use crate::consulate::Consulate;
 use crate::diverge::Diverge;
+use crate::register;
 use crate::store::Store;
 
 /// The consulate, working through the civilization.
-static CONSULATE: Consulate<Diverge> = Consulate { civilization: Diverge, store: Store::Postgres };
+pub static CONSULATE: Consulate<Diverge> = Consulate { civilization: Diverge, store: Store::Postgres };
 
 /// Rule 2.
 static ONE: Mutex<()> = Mutex::const_new(());
@@ -52,24 +56,35 @@ struct Nothing {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Create {
-    /// The civilization to make the citizen on: the id of this
-    /// civilization's record of it, as `diverge run civilizations list`
-    /// shows it.
+    /// The civilization to make it on, by its id here.
     civilization: CivilizationId,
-    /// The citizen's name there, an agent name not taken there; or none,
-    /// for `federated-citizen-<civilization>-<random>`. A name taken there
-    /// is refused, never taken from the agent that has it.
+    /// Its name there, not one taken there; or none, for one made.
     name: Option<String>,
-    /// Whether the citizen takes structured decisions, for the agent it is
-    /// attached to here to answer.
+    /// Whether it takes structured decisions.
     structured_decisions: bool,
+    /// What judges the requests of the citizen and its gateway there:
+    /// "admin", or an authorizer tool on that civilization.
+    #[schemars(schema_with = "authorizer")]
+    authorizer: Authorizer,
+    /// Why, for whoever authorizes it.
+    justification: String,
 }
 
-/// What `delete_citizen` and `detach_citizen` take.
+/// What `delete_citizen` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Delete {
+    /// The citizen, by its id in `list_citizens`.
+    id: i64,
+    /// Why, for whoever authorizes it.
+    justification: String,
+}
+
+/// What `detach_citizen` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Citizen {
-    /// The citizen, by the id `list_citizens` shows.
+    /// The citizen, by its id in `list_citizens`.
     id: i64,
 }
 
@@ -77,15 +92,43 @@ struct Citizen {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Attach {
-    /// The citizen, by the id `list_citizens` shows.
+    /// The citizen, by its id in `list_citizens`.
     id: i64,
     /// The agent here to give its passport to, by name.
     agent: String,
+    /// Why, for whoever authorizes it.
+    justification: String,
+}
+
+/// The schema of an authorizer a citizen may have: the civilization's own is
+/// long, and takes `"none"`, which a citizen could do nothing under.
+fn authorizer(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "anyOf": [
+        { "const": "admin" },
+        { "type": "object", "required": ["template"], "additionalProperties": false, "properties": {
+            "template": { "type": "string", "description": "Its tool template." },
+            "agent": { "type": "object", "description": "The agent it is of, where it is one agent's.", "required": ["template", "index"], "additionalProperties": false, "properties": { "template": { "type": "string" }, "index": { "type": "integer", "minimum": 0 } } },
+        } },
+    ] })
+}
+
+/// Rule 4: why the requests of a call to do `doing` are made; `reason` is
+/// the agent's own, where the tool takes one.
+fn why(doing: &str, reason: Option<&str>) -> String {
+    let agent = register::registered().map(|own| format!(" {}:{}", own.agent.template, own.agent.index)).unwrap_or_default();
+    match reason {
+        Some(reason) => format!("To {doing}, for the agent{agent}. The agent's reason: {reason}"),
+        None => format!("To {doing}, for the agent{agent}, which asked for it."),
+    }
 }
 
 /// A tool, its input schema the JSON Schema of its parameters.
 fn tool<P: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
-    let schema = serde_json::to_value(schemars::schema_for!(P)).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default();
+    let mut schema = serde_json::to_value(schemars::schema_for!(P)).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default();
+    // What says nothing to the agent.
+    for word in ["$schema", "title", "description"] {
+        schema.remove(word);
+    }
     Tool::new(name, description, Arc::new(schema))
 }
 
@@ -94,14 +137,14 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool::<Nothing>(
             LIST,
-            "List the Federated Citizens this consulate made, each brought up to date first: a citizen gone from its civilization is cleaned up here and left out. Each shows its id, name, civilization, its template and index there, its status (active; inactive, its civilization not reached; failed, with what failed and why) and the agents here that have its passport.",
+            "List the Federated Citizens this consulate made, brought up to date first: one gone from its civilization is cleaned up here and left out. `status` is active; inactive, where it could not be read there; or failed, with `why`. `agents` are those here that have its passport.",
         ),
         tool::<Create>(
             CREATE,
-            "Make a Federated Citizen on another civilization, under a name not taken there (or none, for one made), and its passport here, attached to no agent yet. Give it to an agent with attach_citizen.",
+            "Make a Federated Citizen on another civilization, and its passport here, which no agent has yet: give it to one with attach_citizen.",
         ),
-        tool::<Citizen>(DELETE, "Delete a Federated Citizen: on its civilization first, then its passport here, from every agent that has it. A delete that stops part way is finished the next time the citizens are listed."),
-        tool::<Attach>(ATTACH, "Give a Federated Citizen's passport to an agent here, taking it from every other agent first: a citizen is one agent's at a time. That agent is then the citizen."),
+        tool::<Citizen>(DELETE, "Delete a Federated Citizen on its civilization, then its passport here. One that stops part way is finished when the citizens are next listed."),
+        tool::<Attach>(ATTACH, "Give a Federated Citizen's passport to an agent here, which is then the citizen. It is taken from any other agent first."),
         tool::<Citizen>(DETACH, "Take a Federated Citizen's passport from every agent here that has it."),
     ]
 }
@@ -118,24 +161,27 @@ async fn call(name: &str, arguments: JsonObject) -> CallToolResult {
         match name {
             LIST => {
                 let Nothing {} = parameters(arguments)?;
-                Ok(json!({ "citizens": CONSULATE.list().await? }))
+                Ok(json!({ "citizens": CONSULATE.list(&why("bring the citizens it made up to date", None)).await? }))
             }
             CREATE => {
-                let Create { civilization, name, structured_decisions } = parameters(arguments)?;
+                let Create { civilization, name, structured_decisions, authorizer, justification } = parameters(arguments)?;
+                if authorizer == Authorizer::NONE {
+                    return Err("a citizen whose authorizer is \"none\" could not reach its own gateway: give \"admin\", or an authorizer tool on that civilization".to_string());
+                }
                 let civilization = serde_json::to_value(civilization).ok().and_then(|id| id.as_str().map(str::to_string)).ok_or("the civilization is not one")?;
-                CONSULATE.create(&civilization, name.as_deref(), structured_decisions).await
+                CONSULATE.create(&civilization, name.as_deref(), structured_decisions, &authorizer, &why("make a Federated Citizen and its passport", Some(&justification))).await
             }
             DELETE => {
-                let Citizen { id } = parameters(arguments)?;
-                CONSULATE.delete(id).await
+                let Delete { id, justification } = parameters(arguments)?;
+                CONSULATE.delete(id, &why("delete a Federated Citizen and its passport", Some(&justification))).await
             }
             ATTACH => {
-                let Attach { id, agent } = parameters(arguments)?;
-                CONSULATE.attach(id, &agent).await
+                let Attach { id, agent, justification } = parameters(arguments)?;
+                CONSULATE.attach(id, &agent, &why("give a citizen's passport to an agent", Some(&justification))).await
             }
             DETACH => {
                 let Citizen { id } = parameters(arguments)?;
-                CONSULATE.detach(id).await
+                CONSULATE.detach(id, &why("take a citizen's passport from the agents that have it", None)).await
             }
             _ => Err(format!("the consulate has no tool named {name}")),
         }
@@ -178,8 +224,31 @@ mod tests {
     }
 
     #[test]
-    fn a_civilization_is_checked_for_what_it_is() {
-        assert!(parameters::<Create>(json!({ "civilization": "4fT9qZ", "name": "ann", "structured_decisions": true }).as_object().unwrap().clone()).is_ok());
-        assert!(parameters::<Create>(json!({ "civilization": "not one!", "name": "ann", "structured_decisions": true }).as_object().unwrap().clone()).is_err());
+    fn what_a_citizen_is_made_of_is_checked() {
+        let given = |member: &str, value: Value| {
+            let mut given = json!({ "civilization": "4fT9qZ", "name": "ann", "structured_decisions": true, "authorizer": "admin", "justification": "why" });
+            given[member] = value;
+            parameters::<Create>(given.as_object().unwrap().clone())
+        };
+        assert!(given("name", Value::Null).is_ok());
+        assert!(given("authorizer", json!({ "template": "aa" })).is_ok());
+        assert!(given("authorizer", json!({ "template": "aa", "agent": { "template": "bb", "index": 0 } })).is_ok());
+        for (member, wrong) in [("civilization", json!("not one!")), ("authorizer", json!("everyone")), ("authorizer", json!({ "template": "aa", "agent": { "name": "ann" } })), ("justification", Value::Null)] {
+            assert!(given(member, wrong.clone()).is_err(), "{member} {wrong}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_citizen_that_could_do_nothing_is_not_made() {
+        let given = json!({ "civilization": "4fT9qZ", "structured_decisions": true, "authorizer": "none", "justification": "why" });
+        let answer = call(CREATE, given.as_object().unwrap().clone()).await;
+        assert_eq!(answer.is_error, Some(true));
+        assert!(serde_json::to_string(&answer).unwrap().contains("could not reach its own gateway"));
+    }
+
+    #[test]
+    fn why_carries_the_agents_own_reason() {
+        assert_eq!(why("do it", Some("for the desk")), "To do it, for the agent. The agent's reason: for the desk");
+        assert_eq!(why("do it", None), "To do it, for the agent, which asked for it.");
     }
 }

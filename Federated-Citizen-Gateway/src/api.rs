@@ -1,6 +1,5 @@
-//! The gateway's API, beneath `/api`. Who may call it is the civilization's
-//! to say, by its grants of `api` over this tool: the gateway reads nothing
-//! of who called. Before its registration, every request is `409`.
+//! The gateway's API, beneath `/api`. Who may call it is for the authorizer
+//! of whoever calls to say: the gateway reads nothing of who called. Before its registration, every request is `409`.
 //!
 //! For the gateway's own agent:
 //!
@@ -50,12 +49,10 @@
 //!    a link to its log.
 
 use std::convert::Infallible;
-use std::sync::LazyLock;
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use diverge_sdk::civilization::endpoints::agents;
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
 use diverge_sdk::shared::containers::structured_decisions::Decision;
 use futures_util::Stream;
@@ -63,16 +60,25 @@ use rmcp::ErrorData;
 use rmcp::model::CallToolRequestParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 
 use crate::link::{Delivery, Link, NotEmitted, Outcome, Stale};
 use crate::watch::{Content, Watch};
-use crate::{civilization, register, scope};
+use crate::{own, register, scope};
 
-/// The passport's link.
-pub static LINK: LazyLock<Link> = LazyLock::new(Link::default);
+/// What the gateway's doors share.
+struct Shared {
+    /// The passport's link.
+    link: Link,
+    /// What the agent's runs are told.
+    watch: Watch,
+}
 
-/// What the agent's runs are told.
-pub static WATCH: LazyLock<Watch> = LazyLock::new(Watch::default);
+/// What the gateway's doors share, made at its first use.
+async fn shared() -> &'static Shared {
+    static SHARED: OnceCell<Shared> = OnceCell::const_new();
+    SHARED.get_or_init(|| async { Shared { link: Link::default(), watch: Watch::default() } }).await
+}
 
 /// A refusal: its status, and a body of its kind and why.
 pub type Refusal = (StatusCode, Json<Value>);
@@ -93,14 +99,14 @@ struct Watching(u64);
 impl Drop for Watching {
     fn drop(&mut self) {
         let number = self.0;
-        tokio::spawn(async move { LINK.unwatch(number, &WATCH).await });
+        tokio::spawn(async move { shared().await.link.unwatch(number, &shared().await.watch).await });
     }
 }
 
 /// `POST /api/watch`: rule 1.
 pub async fn watch() -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
     registered()?;
-    let (number, mut items) = LINK.watch(&WATCH).await;
+    let (number, mut items) = shared().await.link.watch(&shared().await.watch).await;
     let events = async_stream::stream! {
         let _open = Watching(number);
         while let Some(item) = items.recv().await {
@@ -138,7 +144,7 @@ fn stale(why: Stale) -> Refusal {
 
 /// Rule 2: a delivery made, its id; or refused at once.
 async fn delivered(by: u64, make: impl FnOnce(u64) -> Delivery) -> Result<Json<Value>, Refusal> {
-    let id = LINK.deliver(by, &WATCH, make).await.map_err(stale)?;
+    let id = shared().await.link.deliver(by, &shared().await.watch, make).await.map_err(stale)?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -170,7 +176,7 @@ pub struct Emitted {
 /// `POST /api/emitted`: rule 3.
 pub async fn emitted(Json(body): Json<Emitted>) -> Result<Json<Value>, Refusal> {
     registered()?;
-    LINK.emitted(body.watch, body.id, body.emitted, &WATCH).await.map_err(stale)?;
+    shared().await.link.emitted(body.watch, body.id, body.emitted, &shared().await.watch).await.map_err(stale)?;
     Ok(Json(json!({})))
 }
 
@@ -180,14 +186,14 @@ struct Linked(u64);
 impl Drop for Linked {
     fn drop(&mut self) {
         let number = self.0;
-        tokio::spawn(async move { LINK.close(number, &WATCH).await });
+        tokio::spawn(async move { shared().await.link.close(number, &shared().await.watch).await });
     }
 }
 
 /// `POST /api/passport/messages`: rule 3.
 pub async fn messages() -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
     registered()?;
-    let (number, mut deliveries) = LINK.open(&WATCH).await;
+    let (number, mut deliveries) = shared().await.link.open(&shared().await.watch).await;
     let events = async_stream::stream! {
         let _open = Linked(number);
         while let Some(delivery) = deliveries.recv().await {
@@ -211,7 +217,7 @@ pub struct Answered {
 /// `POST /api/passport/outcome`: rule 4.
 pub async fn outcome(Json(body): Json<Answered>) -> Result<Json<Value>, Refusal> {
     registered()?;
-    LINK.outcome(body.link, body.id, body.outcome, &WATCH).await;
+    shared().await.link.outcome(body.link, body.id, body.outcome, &shared().await.watch).await;
     Ok(Json(json!({})))
 }
 
@@ -227,7 +233,7 @@ pub struct Echoed {
 /// `POST /api/passport/echoed`: rule 4.
 pub async fn echoed(Json(body): Json<Echoed>) -> Result<Json<Value>, Refusal> {
     registered()?;
-    LINK.echoed(body.link, body.id, body.going, &WATCH).await;
+    shared().await.link.echoed(body.link, body.id, body.going, &shared().await.watch).await;
     Ok(Json(json!({})))
 }
 
@@ -242,7 +248,7 @@ pub struct Dropped {
 /// `POST /api/passport/dropped`: rule 4.
 pub async fn dropped(Json(body): Json<Dropped>) -> Result<Json<Value>, Refusal> {
     registered()?;
-    LINK.dropped(body.link, body.id, &WATCH).await;
+    shared().await.link.dropped(body.link, body.id, &shared().await.watch).await;
     Ok(Json(json!({})))
 }
 
@@ -258,7 +264,7 @@ pub struct Decided {
 /// `POST /api/passport/decided`: rule 4.
 pub async fn decided(Json(body): Json<Decided>) -> Result<Json<Value>, Refusal> {
     registered()?;
-    LINK.decided(body.link, body.key, body.decisions, &WATCH).await;
+    shared().await.link.decided(body.link, body.key, body.decisions, &shared().await.watch).await;
     Ok(Json(json!({})))
 }
 
@@ -273,14 +279,14 @@ pub struct Ran {
 /// `POST /api/passport/run`: rule 4.
 pub async fn run(Json(body): Json<Ran>) -> Result<Json<Value>, Refusal> {
     registered()?;
-    LINK.ran(body.link, body.running, &WATCH).await;
+    shared().await.link.ran(body.link, body.running, &shared().await.watch).await;
     Ok(Json(json!({})))
 }
 
 /// `POST /api/passport/notifications`: rule 5.
 pub async fn notifications() -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
     registered()?;
-    let mut notices = scope::NOTICES.subscribe();
+    let mut notices = scope::notices().await.subscribe();
     let scope = scope::upstream().await.map_err(|error| refused(StatusCode::BAD_GATEWAY, "agent", &error.message))?;
     let mut ended = scope.ended.subscribe();
     let events = async_stream::stream! {
@@ -359,7 +365,7 @@ pub async fn emit(Json(body): Json<Emit>) -> Result<Json<Value>, Refusal> {
     {
         return Err(refused(StatusCode::BAD_REQUEST, "content", "`data` and `mime_type` are both required, and neither is empty"));
     }
-    let id = LINK.emit(body.link, body.item, &WATCH).await.map_err(not_emitted)?;
+    let id = shared().await.link.emit(body.link, body.item, &shared().await.watch).await.map_err(not_emitted)?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -384,7 +390,7 @@ pub struct Emission {
 /// `POST /api/passport/emission`: rule 8.
 pub async fn emission(Json(body): Json<Emission>) -> Result<Json<Value>, Refusal> {
     registered()?;
-    let answered = LINK.emission(body.link, body.id).await.map_err(not_emitted)?;
+    let answered = shared().await.link.emission(body.link, body.id).await.map_err(not_emitted)?;
     match answered.await {
         Ok(true) => Ok(Json(json!({}))),
         _ => Err(not_emitted(NotEmitted::Unwatched)),
@@ -393,19 +399,7 @@ pub async fn emission(Json(body): Json<Emission>) -> Result<Json<Value>, Refusal
 
 /// `POST /api/passport/whoami`: rule 8.
 pub async fn whoami() -> Result<Json<Value>, Refusal> {
-    registered()?;
-    let unreached = |why: String| refused(StatusCode::BAD_GATEWAY, "civilization", &why);
-    let own = registered()?.agent.reference();
-    let handle = civilization::handle().await.map_err(unreached)?;
-    let request = agents::get::client::request::Frame { agent: own, relay: None };
-    let agent = match agents::get::client::execute::execute(&handle, &request).await {
-        Ok(agents::get::server::response::Frame::Found(agent)) => agent,
-        Ok(other) => return Err(unreached(format!("the civilization answered {}", serde_json::to_string(&other).unwrap_or_default()))),
-        Err(error) => {
-            civilization::forget().await;
-            return Err(unreached(error.to_string()));
-        }
-    };
+    let agent = own::agent(registered()?).await.map_err(|fault| refused(StatusCode::BAD_GATEWAY, "civilization", &fault.to_string()))?;
     let link = format!("diverge://agents/{}/{}/logs", agent.template, agent.index);
     Ok(Json(json!({ "name": agent.name, "template": agent.template, "index": agent.index, "link": link })))
 }

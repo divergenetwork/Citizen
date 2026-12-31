@@ -8,8 +8,8 @@
 //!    alone: any other caller, the public among them, is `403`.
 //! 2. `/api/url` answers `{"url":"<the API's public URL>/mcp"}`. The
 //!    public URL is read from the civilization at each request, never kept, so
-//!    it is the one open now. While the exposure is closed it is `503`,
-//!    with the civilization's reason.
+//!    it is the one open now. Where it cannot be read, or the exposure is
+//!    closed, it is `503`, with why.
 //! 3. `/api/key` answers `{"key":…}`.
 //!
 //! And for the gateway's own agent alone, any other caller `403`:
@@ -28,14 +28,13 @@ use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
-use diverge_sdk::civilization::endpoints::tools;
-use diverge_sdk::civilization::expose::Door;
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::state::{INBOX, STORE, WATCH};
-use crate::{caller, civilization, register};
+use crate::state::{self, INBOX, STORE};
+use crate::watch::Watch;
+use crate::{caller, own, register};
 
 /// A refusal: its status, and a body of its kind and why.
 pub type Refusal = (StatusCode, Json<Value>);
@@ -55,34 +54,11 @@ fn person(headers: &HeaderMap) -> Result<(), Refusal> {
     caller::person(headers).map_err(|why| refused(StatusCode::FORBIDDEN, "forbidden", &why))
 }
 
-/// The API's public URL as the civilization has it open now, with no `/` at
-/// its end; or why there is none.
-pub async fn address() -> Result<String, Refusal> {
-    let unreached = |why: String| refused(StatusCode::SERVICE_UNAVAILABLE, "civilization", &why);
-    let own = registered()?.own.clone();
-    let handle = civilization::handle().await.map_err(unreached)?;
-    let request = tools::get::client::request::Frame { tool: own, arguments: false, relay: None };
-    let found = match tools::get::client::execute::execute(&handle, &request).await {
-        Ok(tools::get::server::response::Frame::Found(found)) => found,
-        Ok(other) => return Err(unreached(format!("the civilization answered the gateway's own record with {}", serde_json::to_string(&other).unwrap_or_default()))),
-        Err(error) => {
-            civilization::forget().await;
-            return Err(unreached(error.to_string()));
-        }
-    };
-    let Some(exposure) = found.exposures.into_iter().find(|exposure| exposure.door == Door::Api) else {
-        return Err(refused(StatusCode::SERVICE_UNAVAILABLE, "unexposed", "the gateway's API is not exposed: its template names no exposure"));
-    };
-    match exposure.url {
-        Some(url) => Ok(url.trim_end_matches('/').to_string()),
-        None => Err(refused(StatusCode::SERVICE_UNAVAILABLE, "closed", exposure.closed.as_deref().unwrap_or("the exposure is closed"))),
-    }
-}
-
 /// `GET /api/url`: rules 1 and 2.
 pub async fn url(headers: HeaderMap) -> Result<Json<Value>, Refusal> {
     person(&headers)?;
-    Ok(Json(json!({ "url": format!("{}/mcp", address().await?) })))
+    let address = own::address(registered()?).await.map_err(|fault| refused(StatusCode::SERVICE_UNAVAILABLE, "url", &fault.to_string()))?;
+    Ok(Json(json!({ "url": format!("{address}/mcp") })))
 }
 
 /// `GET /api/key`: rules 1 and 3.
@@ -98,11 +74,11 @@ fn own_agent(headers: &HeaderMap) -> Result<(), Refusal> {
 }
 
 /// The open watch, for as long as this lives.
-struct Open(u64);
+struct Open(&'static Watch, u64);
 
 impl Drop for Open {
     fn drop(&mut self) {
-        WATCH.end(self.0);
+        self.0.end(self.1);
     }
 }
 
@@ -112,9 +88,10 @@ const LOOK: Duration = Duration::from_secs(1);
 /// `POST /api/watch`: rule 4.
 pub async fn watch(headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
     own_agent(&headers)?;
-    let (number, mut items) = WATCH.begin();
+    let watch = state::watch().await;
+    let (number, mut items) = watch.begin();
     let events = async_stream::stream! {
-        let _open = Open(number);
+        let _open = Open(watch, number);
         let mut look = tokio::time::interval(LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -124,7 +101,7 @@ pub async fn watch(headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<E
                     // A newer watch ended this one.
                     None => break,
                 },
-                _ = look.tick() => match WATCH.idle(number) {
+                _ = look.tick() => match watch.idle(number) {
                     Some(idle) => idle,
                     None => continue,
                 },
@@ -150,8 +127,9 @@ pub async fn enqueue(headers: HeaderMap, Json(enqueued): Json<Enqueued>) -> Resu
     if enqueued.messages.is_empty() || enqueued.messages.iter().any(|message| message.content.is_empty()) {
         return Err(refused(StatusCode::BAD_REQUEST, "content", "messages are needed, each with content"));
     }
-    let busy = WATCH.busy();
+    let watch = state::watch().await;
+    let busy = watch.busy();
     INBOX.enqueue(enqueued.messages.into_iter().map(|message| (message.key, message.content)).collect()).await.map_err(|why| refused(StatusCode::SERVICE_UNAVAILABLE, "store", &why))?;
     drop(busy);
-    Ok(Json(json!({ "epoch": WATCH.touch() })))
+    Ok(Json(json!({ "epoch": watch.touch() })))
 }

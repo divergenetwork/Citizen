@@ -1,6 +1,6 @@
 //! What the doors share.
 
-use std::sync::LazyLock;
+use tokio::sync::OnceCell;
 
 use crate::inbox::Inbox;
 use crate::store::Store;
@@ -10,7 +10,10 @@ use crate::watch::Watch;
 pub static STORE: Store = Store::Postgres;
 
 /// The messages the gateway's agent is sent.
-pub static INBOX: LazyLock<Inbox> = LazyLock::new(|| Inbox::new(&STORE));
+pub static INBOX: Inbox = Inbox::new(&STORE);
 
 /// What the gateway's agent is told, for its runs.
-pub static WATCH: LazyLock<Watch> = LazyLock::new(Watch::default);
+pub async fn watch() -> &'static Watch {
+    static WATCH: OnceCell<Watch> = OnceCell::const_new();
+    WATCH.get_or_init(|| async { Watch::default() }).await
+}

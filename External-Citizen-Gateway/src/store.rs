@@ -95,7 +95,7 @@ fn stored((id, key, received, Json(content)): Row) -> Stored {
 async fn pool() -> Result<&'static PgPool, String> {
     static POOL: OnceCell<PgPool> = OnceCell::const_new();
     POOL.get_or_try_init(|| async {
-        let pool = PgPoolOptions::new().max_connections(4).connect(&civilization::client().postgres_url(Scope::Instance)).await.map_err(|error| error.to_string())?;
+        let pool = PgPoolOptions::new().max_connections(4).connect(&civilization::client().await.postgres_url(Scope::Instance)).await.map_err(|error| error.to_string())?;
         for statement in CREATE {
             sqlx::query(statement).execute(&pool).await.map_err(|error| error.to_string())?;
         }

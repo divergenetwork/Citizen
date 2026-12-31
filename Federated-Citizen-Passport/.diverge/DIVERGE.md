@@ -10,12 +10,16 @@
     "type": "object",
     "properties": {
       "civilization": {
-        "description": "The civilization the citizen is on: the id of this civilization's\nrecord of it, as `diverge run civilizations list` shows it. Every\nrequest to the citizen is relayed there.",
+        "description": "The civilization the citizen is on: the id of this civilization's\nrecord of it. Every request to the citizen is relayed there.",
         "$ref": "#/$defs/CivilizationId"
       },
       "agent": {
-        "description": "The Federated Citizen on that civilization, by its template and its\nindex there, as `diverge run agents get` shows them there.",
+        "description": "The Federated Citizen on that civilization, by its template and its\nindex there.",
         "$ref": "#/$defs/Citizen"
+      },
+      "gateway": {
+        "description": "The citizen's gateway: its tool template there, by id, as the\ncitizen's own `gateway` argument names it.",
+        "type": "string"
       },
       "structured_decisions": {
         "description": "Whether a structured decision sent to the citizen is given to this\nagent to answer. With `false` it is refused. The citizen has the\nsame switch, and a decision is answered only where both are\n`true`.",
@@ -26,6 +30,7 @@
     "required": [
       "civilization",
       "agent",
+      "gateway",
       "structured_decisions"
     ],
     "examples": [
@@ -35,6 +40,7 @@
           "template": "<the citizen's template id>",
           "index": 0
         },
+        "gateway": "<the citizen's gateway's template id>",
         "structured_decisions": true
       }
     ],
@@ -67,7 +73,7 @@
       }
     }
   },
-  "memory": 134217728,
+  "memory": 100663296,
   "disk": 67108864,
   "mode": "eager",
   "scope": "instance"
@@ -82,10 +88,9 @@ reaches your agent, and your agent answers as the citizen, with the citizen's to
 ## Before you start
 
 - **A Federated Citizen on the other civilization**, made for your agent: the `federated-citizen`
-  agent. Its page says how, and what that civilization must grant this one's account. The
-  `federated-citizen-consulate` tool makes the citizen and this passport together, and hands the
-  passport out: the usual way.
-- **This civilization's record of the other one** (`civilizations add`). Its id is what the passport
+  agent. The `federated-citizen-consulate` tool makes the citizen and this passport together, and hands
+  the passport out: the usual way.
+- **This civilization's record of the other one**. Its id is what the passport
   takes, and what your agent sees the citizen's messages marked with.
 
 ## Setting it up
@@ -94,27 +99,37 @@ reaches your agent, and your agent answers as the citizen, with the citizen's to
 {
   "civilization": "<the id of this civilization's record of the other one>",
   "agent": { "template": "<the citizen's template id there>", "index": <its index there> },
+  "gateway": "<the citizen's gateway's template id there>",
   "structured_decisions": true
 }
 ```
 
-- **`civilization`**: as `diverge run civilizations list` shows it.
+- **`civilization`**: the record by its id, as this civilization lists it.
 - **`agent`**: the Federated Citizen there, by the template and index its civilization shows.
+- **`gateway`**: what the citizen's own `gateway` argument says.
 - **`structured_decisions`**: `true` lets your agent answer the structured decisions the citizen is sent;
   `false` refuses them. The citizen has the same switch: a decision is answered only where both are
   `true`.
 
-```bash
-diverge run tools templates create '{
+The template:
+
+```json
+{
   "image": {"digest": "sha256:<the digest of this image>",
             "references": [{"registry": "registry.diverge.network", "name": "diverge/federated-citizen-passport"}]},
   "extra_memory": 0,
   "extra_disk": 0,
-  "arguments": {"civilization": "<id>", "agent": {"template": "<template>", "index": <index>}, "structured_decisions": true}
-}'
-# {"created":"<passport template id>"}
-diverge run agents edit '{"agent":{"name":"<your agent>"},"patch":[{"op":"add","path":"/tools/<passport template id>","value":{}}]}'
+  "arguments": {
+    "civilization": "<the id of this civilization's record of the other one>",
+    "agent": {"template": "<the citizen's template id there>", "index": <its index there>},
+    "gateway": "<the citizen's gateway's template id there>",
+    "structured_decisions": true
+  },
+  "authorizer": "admin"
+}
 ```
+
+Attach it to your agent.
 
 The passport connects to the citizen at once, and keeps trying for as long as your agent has it.
 
@@ -156,11 +171,24 @@ these tools, named `citizen-<id>_<tool>`:
 
 ## What it is allowed to do
 
-- **Relay to the other civilization**, the one its arguments name, and no other: every request of the
-  citizen goes there.
-- **Message your agent**, to deliver what the citizen is sent.
-- **Read your agent's log**, to know when its runs begin and end, and when it takes up a message the
-  citizen was sent. It reads nothing else there.
+| Request | Of what | Why |
+|---|---|---|
+| `tools/api` | the citizen's gateway, relayed to its civilization | everything it does as the citizen |
+| `agents/message` | your agent | to give it what the citizen is sent |
+| `logs/list` | your agent | to know when its runs begin and end, and when it takes up a message the citizen was sent |
+
+- **A passport the consulate makes** has the consulate for its authorizer, which allows these and nothing
+  else.
+- **`"admin"`** allows all of them. The passport makes no others, whatever your agent does with it.
+- **`"none"`** refuses all of them: the passport does not work.
+- **An authorizer tool of your own** must allow all three, and be quick: the passport makes a request at
+  nearly every step of your agent's runs.
+
+**The other civilization judges the first one too**, by the authorizer of the account this civilization has
+there.
+
+Refused the gateway, or the log, the passport does not ask again by itself. It connects again after your
+agent next uses one of its tools, which answers with the refusal.
 
 ## What it keeps
 
@@ -170,7 +198,9 @@ Nothing. A message the citizen is sent while the passport is not connected is re
 
 | what you see | why | what to do |
 |---|---|---|
-| The citizen's tools never appear, and `whoami` says not connected | the other civilization does not let this one's account use the citizen's gateway, or `agent` names another agent | Check the role the citizen's page gives this civilization's account there, and the `agent` here |
+| The citizen's tools never appear, and `whoami` says the passport is not authorized | the passport's authorizer refused it, or the other civilization refused this one's account; the answer has the refusal's words | allow it, then have your agent use `whoami` again |
+| The citizen's tools never appear, and `whoami` says not connected | the other civilization is not reached, or `agent` or `gateway` names another | check both against what that civilization shows |
+| Messages to the citizen fail `not_delivered` | the passport's authorizer refused `agents/message` | allow it |
 | Structured decisions are refused | `structured_decisions` is `false` here, or on the citizen | Make both `true` |
 
 Source: <https://github.com/divergenetwork/Citizen>

@@ -1,17 +1,21 @@
 //! The citizen's civilization, reached by relay: every request of the
-//! citizen and its gateway carries `relay`, the id of this civilization's
-//! record of it, and is served there as the account the record names.
+//! citizen's gateway carries `relay`, the id of this civilization's record
+//! of it, and is served there as the account the record names.
 //!
 //! The rules:
 //!
-//! 1. **The gateway is found by asking for the citizen** ([`gateway`]):
-//!    its first dependency is its gateway's template, owned by it.
+//! 1. **The gateway is the one the passport's arguments name**
+//!    ([`gateway`]), owned by the citizen they name.
 //! 2. **Every request of the gateway is a `POST` of a JSON body to its
 //!    API** ([`post`]). An answer that is not `200` is a refusal, with its
 //!    status and its JSON reason; a gateway not reached is one too, with
 //!    why.
+//! 3. **Every request says why it is made**, for the authorizers it is put
+//!    to: the passport's here, and this civilization's account's there. One
+//!    either refuses is [`Refused::Unauthorized`], and is not made again
+//!    here. One that could not be decided on was not done, and is made once
+//!    more.
 
-use diverge_sdk::civilization::endpoints::agents;
 use diverge_sdk::civilization::endpoints::tools::api;
 use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::civilization::reference;
@@ -20,49 +24,30 @@ use diverge_sdk::shared::relay::Relay;
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
+use crate::fault::{Fault, said};
+use crate::register::Registered;
 use crate::{civilization, register};
 
-/// The most of an answer's body that is read whole.
-const WHOLE: usize = 16 * 1024 * 1024;
-
-/// The relay every request carries.
-fn relay() -> Result<Relay, String> {
-    let registered = register::registered().ok_or("the passport is not registered")?;
-    Ok(Relay(vec![registered.arguments.civilization]))
-}
-
-/// The citizen, as a request of its civilization names it.
-fn citizen() -> Result<reference::Agent, String> {
-    let registered = register::registered().ok_or("the passport is not registered")?;
-    let agent = &registered.arguments.agent;
-    Ok(reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index })
-}
-
 /// Rule 1: the citizen's gateway.
-pub async fn gateway() -> Result<reference::Tool, String> {
-    let handle = civilization::handle().await?;
-    let request = agents::get::client::request::Frame { agent: citizen()?, relay: Some(relay()?) };
-    match agents::get::client::execute::execute(&handle, &request).await {
-        Ok(agents::get::server::response::Frame::Found(agent)) => {
-            let template = agent.dependencies.first().cloned().ok_or("the citizen declares no gateway")?;
-            Ok(reference::Tool { template, owner: reference::Owner::Agent(citizen()?) })
-        }
-        Ok(other) => Err(format!("the citizen's civilization answered {}", serde_json::to_string(&other).unwrap_or_default())),
-        Err(error) => {
-            civilization::forget().await;
-            Err(error.to_string())
-        }
-    }
+pub fn gateway(registered: &Registered) -> reference::Tool {
+    let citizen = &registered.arguments.agent;
+    let citizen = reference::Agent::TemplateIndex { template: citizen.template.clone(), index: citizen.index };
+    reference::Tool { template: registered.arguments.gateway.clone(), owner: reference::Owner::Agent(citizen) }
 }
 
-/// Why a request of the gateway was not answered `200` (rule 2).
+/// Why a request of the gateway was not answered `200` (rules 2 and 3).
 #[derive(Debug)]
 pub enum Refused {
     /// The gateway answered, and not with `200`: its status, and its
     /// reason.
     Answered(u16, Value),
-    /// The gateway is not there: the citizen was made again, or is gone.
+    /// The gateway is not there: the citizen was deleted, or has none of
+    /// that template.
     Gone,
+    /// An authorizer refused the request, in these words.
+    Unauthorized(String),
+    /// An authorizer could not decide, and why. Nothing was done.
+    Undecided(String),
     /// The gateway was not reached, with why.
     Unreached(String),
 }
@@ -72,46 +57,96 @@ impl std::fmt::Display for Refused {
         match self {
             Refused::Answered(status, reason) => write!(f, "the citizen's gateway answered {status}: {reason}"),
             Refused::Gone => f.write_str("the citizen's gateway is not there"),
+            Refused::Unauthorized(why) | Refused::Undecided(why) => f.write_str(why),
             Refused::Unreached(why) => write!(f, "the citizen's gateway was not reached: {why}"),
         }
     }
 }
 
-/// Rule 2: one request of `gateway` at `path` with `body`, and the stream
-/// the rest of its `200` answer comes down.
-pub async fn post(gateway: &reference::Tool, path: &str, body: &Value) -> Result<api::client::execute::ExecuteStream, Refused> {
-    let body = body.to_string().into_bytes();
-    let handle = civilization::handle().await.map_err(Refused::Unreached)?;
-    let request = api::client::request::Frame {
+impl From<Refused> for Fault {
+    fn from(refused: Refused) -> Fault {
+        match refused {
+            Refused::Unauthorized(why) => Fault::Refused(why),
+            Refused::Undecided(why) => Fault::Undecided(why),
+            refused => Fault::Failed(refused.to_string()),
+        }
+    }
+}
+
+/// Rule 3: which step a request at `path` is.
+fn step(path: &str) -> &'static str {
+    match path {
+        "/api/passport/messages" => "to receive what the citizen is sent",
+        "/api/passport/notifications" => "to hear when the citizen's tools change",
+        "/api/passport/tools/list" | "/api/passport/resources/list" => "to list what the citizen can use",
+        "/api/passport/tools/call" => "to call one of the citizen's tools",
+        "/api/passport/resources/read" => "to read one of the citizen's resources",
+        "/api/passport/run" => "to say whether its agent is in a run",
+        "/api/passport/outcome" | "/api/passport/echoed" | "/api/passport/dropped" => "to say what became of a message",
+        "/api/passport/decided" => "to give its agent's answer to a structured decision",
+        "/api/passport/emit" | "/api/passport/emission" => "to show in the citizen's run what its agent does",
+        "/api/passport/whoami" => "to say which agent the citizen is",
+        _ => "to act as the citizen",
+    }
+}
+
+/// Rules 2 and 3: the request at `path`, whose body is `length` bytes.
+fn request(registered: &Registered, gateway: &reference::Tool, path: &str, length: usize) -> api::client::request::Frame {
+    api::client::request::Frame {
+        justification: Some(format!("To reach the citizen's gateway, as its passport: {}.", step(path))),
         tool: gateway.clone(),
         head: Head {
             method: "POST".to_string(),
             path: path.to_string(),
-            headers: vec![("content-type".to_string(), "application/json".to_string()), ("content-length".to_string(), body.len().to_string())],
+            headers: vec![("content-type".to_string(), "application/json".to_string()), ("content-length".to_string(), length.to_string())],
         },
-        relay: Some(relay().map_err(Refused::Unreached)?),
-    };
-    let (mut answers, way) = match api::client::execute::execute(&handle, &request).await {
-        Ok(opened) => opened,
-        Err(error) => {
-            civilization::forget().await;
-            return Err(Refused::Unreached(error.to_string()));
-        }
-    };
-    if way.body(&body).await.is_err() || way.end().await.is_err() {
-        civilization::forget().await;
-        return Err(Refused::Unreached("the connection to the civilization was lost".to_string()));
+        relay: Some(Relay(vec![registered.arguments.civilization])),
+    }
+}
+
+/// What the first frame of an answer comes to: `None` where it is a head,
+/// which is the gateway's own.
+fn unanswered(frame: &Frame) -> Option<Refused> {
+    const DOING: &str = "use the citizen's gateway";
+    Some(match frame {
+        Frame::Head(_) => return None,
+        Frame::NotFound => Refused::Gone,
+        Frame::Unauthorized => Refused::Unauthorized(Fault::refused(DOING, None).to_string()),
+        Frame::UnauthorizedWithMessage(message) => Refused::Unauthorized(Fault::refused(DOING, Some(message.clone())).to_string()),
+        Frame::UnauthorizedWithError(error) => Refused::Undecided(Fault::undecided(DOING, error).to_string()),
+        Frame::NoApi => Refused::Unreached("the tool the `gateway` argument names has no API, so it is no gateway".to_string()),
+        Frame::Error(error) => Refused::Unreached(said(error)),
+        Frame::Body(_) => Refused::Unreached("the gateway answered a body before a head".to_string()),
+    })
+}
+
+/// Rule 2: one request, and the stream the rest of its `200` answer comes
+/// down.
+async fn once(request: &api::client::request::Frame, body: &[u8]) -> Result<api::client::execute::ExecuteStream, Refused> {
+    let (mut answers, way) = civilization::open(|handle| async move { api::client::execute::execute(&handle, request).await }).await.map_err(|fault| Refused::Unreached(fault.to_string()))?;
+    // A body that does not go out whole is no failure of its own: a request
+    // refused is over at once, and its answer says so.
+    if way.body(body).await.is_ok() {
+        let _ = way.end().await;
     }
     match answers.next().await {
         Some(Ok(Frame::Head(head))) if head.status == 200 => Ok(answers),
         Some(Ok(Frame::Head(head))) => Err(Refused::Answered(head.status, whole(&mut answers).await)),
-        Some(Ok(Frame::NotFound)) => Err(Refused::Gone),
-        Some(Ok(Frame::Forbidden)) => Err(Refused::Unreached("this civilization's account there may not use the citizen's gateway".to_string())),
-        Some(Ok(Frame::NoApi)) => Err(Refused::Unreached("the citizen's gateway declares no API".to_string())),
-        Some(Ok(Frame::Error(error))) => Err(Refused::Unreached(error.0.to_string())),
-        Some(Ok(Frame::Body(_))) => Err(Refused::Unreached("the gateway answered a body before a head".to_string())),
+        Some(Ok(frame)) => Err(unanswered(&frame).unwrap_or_else(|| Refused::Unreached("the gateway did not answer".to_string()))),
         Some(Err(error)) => Err(Refused::Unreached(error.to_string())),
         None => Err(Refused::Unreached("the gateway did not answer".to_string())),
+    }
+}
+
+/// Rules 2 and 3: one request of `gateway` at `path` with `body`, and the
+/// stream the rest of its `200` answer comes down.
+pub async fn post(gateway: &reference::Tool, path: &str, body: &Value) -> Result<api::client::execute::ExecuteStream, Refused> {
+    let registered = register::registered().ok_or_else(|| Refused::Unreached("the passport is not registered".to_string()))?;
+    let body = body.to_string().into_bytes();
+    let request = request(registered, gateway, path, body.len());
+    match once(&request, &body).await {
+        Err(Refused::Undecided(_)) => once(&request, &body).await,
+        done => done,
     }
 }
 
@@ -121,9 +156,6 @@ async fn whole(answers: &mut api::client::execute::ExecuteStream) -> Value {
     let mut body: Vec<u8> = Vec::new();
     while let Some(Ok(Frame::Body(bytes))) = answers.next().await {
         body.extend_from_slice(&bytes);
-        if body.len() > WHOLE {
-            break;
-        }
     }
     serde_json::from_slice(&body).unwrap_or_else(|_| json!({ "error": String::from_utf8_lossy(&body) }))
 }
@@ -152,6 +184,29 @@ pub fn events(buffer: &mut Vec<u8>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registered() -> Registered {
+        let arguments = json!({ "civilization": "4fT9qZ", "agent": { "template": "9f2c", "index": 3 }, "gateway": "66cc", "structured_decisions": true });
+        Registered { agent: register::Agent { template: "11aa".into(), index: 0 }, template: "22bb".into(), arguments: serde_json::from_value(arguments).expect("arguments") }
+    }
+
+    #[test]
+    fn a_request_is_of_the_citizens_own_gateway_relayed_with_why() {
+        let registered = registered();
+        let request = serde_json::to_value(request(&registered, &gateway(&registered), "/api/passport/run", 2)).expect("JSON");
+        assert_eq!(request["tool"], json!({ "template": "66cc", "owner": { "agent": { "template": "9f2c", "index": 3 } } }));
+        assert_eq!(request["relay"], json!(["4fT9qZ"]));
+        assert_eq!(request["justification"], "To reach the citizen's gateway, as its passport: to say whether its agent is in a run.");
+    }
+
+    #[test]
+    fn only_a_clean_refusal_is_one() {
+        let error = diverge_sdk::shared::error::Error(json!("it did not start"));
+        assert!(matches!(unanswered(&Frame::UnauthorizedWithMessage("ask Ronald".into())), Some(Refused::Unauthorized(why)) if why.ends_with(": ask Ronald")));
+        assert!(matches!(unanswered(&Frame::Unauthorized), Some(Refused::Unauthorized(_))));
+        assert!(matches!(unanswered(&Frame::UnauthorizedWithError(error)), Some(Refused::Undecided(_))));
+        assert!(matches!(Fault::from(Refused::Gone), Fault::Failed(_)));
+    }
 
     #[test]
     fn events_are_taken_whole() {

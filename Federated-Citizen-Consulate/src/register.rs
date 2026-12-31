@@ -1,5 +1,4 @@
-//! `POST /register`: who the consulate is, once, and what it asks of the
-//! civilization.
+//! `POST /register`: who the consulate is, once.
 //!
 //! The rules:
 //!
@@ -8,41 +7,33 @@
 //!    registration that says it is owned by anything but an agent is
 //!    `400`.
 //! 3. A second registration, whatever it carries, is `409`.
-//! 4. Otherwise `200`, declaring no dependency, and [`permissions`].
-
-use std::sync::OnceLock;
+//! 4. Otherwise `204`.
 
 use axum::Json;
 use axum::http::StatusCode;
-use diverge_sdk::civilization::key;
+use diverge_sdk::civilization::key::{self, exact};
 use diverge_sdk::container_proxy::inside::register;
-use diverge_sdk::container_proxy::inside::register::response::Response;
 use diverge_sdk::shared::containers::request::Which;
-use diverge_sdk::shared::permission::Grant;
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 
 use crate::arguments::Arguments;
 
-/// The one registration.
-static REGISTERED: OnceLock<()> = OnceLock::new();
+/// What the one registration gave: which tool the consulate is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    /// Its tool template.
+    pub template: String,
+    /// The agent it is of.
+    pub agent: exact::Agent,
+}
 
-/// What the consulate asks of the civilization:
-///
-/// - `relay` to any remote civilization: a citizen is made on the one a
-///   request names, and every request of its is relayed there;
-/// - `create`, `get` and `delete` over tool templates: the passports;
-/// - `attach` and `detach` of any tool template to any agent: handing a
-///   passport to an agent, and taking it back;
-/// - `list` over tools: which agents have a passport.
-pub fn permissions() -> Vec<Grant> {
-    serde_json::from_value(json!([
-        { "civilizations": { "actions": ["relay"], "within": "any" } },
-        { "tools_templates": ["create"] },
-        { "tools_templates": { "actions": ["get", "delete"], "within": "any" } },
-        { "tools_templates": { "actions": ["attach", "detach"], "within": "any", "agents": "any" } },
-        { "tools": { "actions": ["list"], "within": "any" } },
-    ]))
-    .expect("the consulate's grants are grants")
+/// The one registration.
+static REGISTERED: OnceCell<Registered> = OnceCell::const_new();
+
+/// The registration; `None` before it.
+pub fn registered() -> Option<&'static Registered> {
+    REGISTERED.get()
 }
 
 /// A refusal, with its kind and why.
@@ -51,36 +42,17 @@ fn refused(status: StatusCode, kind: &str, error: &str) -> (StatusCode, Json<Val
 }
 
 /// `POST /register`: rules 1 to 4.
-pub async fn register(Json(request): Json<register::request::Request>) -> Result<(StatusCode, Json<Response>), (StatusCode, Json<Value>)> {
+pub async fn register(Json(request): Json<register::request::Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     // Rule 1.
     serde_json::from_value::<Arguments>(request.arguments).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
     // Rule 2.
-    if !matches!(request.which, Which::Owner(key::Owner::Agent(_))) {
+    let Which::Owner(key::Owner::Agent(agent)) = request.which else {
         return Err(refused(StatusCode::BAD_REQUEST, "owner", "the consulate is one agent's, and this registration says otherwise"));
-    }
+    };
     // Rule 3.
-    if REGISTERED.set(()).is_err() {
+    if REGISTERED.set(Registered { template: request.template, agent: exact::Agent { template: agent.template, index: agent.index } }).is_err() {
         return Err(refused(StatusCode::CONFLICT, "registered", "the consulate is registered, and it never changes"));
     }
     // Rule 4.
-    Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions: permissions() })))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn permissions_are_these_and_no_more() {
-        assert_eq!(
-            serde_json::to_value(permissions()).unwrap(),
-            json!([
-                { "civilizations": { "actions": ["relay"], "within": "any" } },
-                { "tools_templates": ["create"] },
-                { "tools_templates": { "actions": ["get", "delete"], "within": "any" } },
-                { "tools_templates": { "actions": ["attach", "detach"], "within": "any", "agents": "any" } },
-                { "tools": { "actions": ["list"], "within": "any" } },
-            ])
-        );
-    }
+    Ok(StatusCode::NO_CONTENT)
 }

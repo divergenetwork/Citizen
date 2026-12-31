@@ -1,33 +1,25 @@
-//! `POST /register`: the arguments, once; the gateway the agent depends
-//! on and what it asks of the civilization, answered.
+//! `POST /register`: who the agent is and which its gateway is, once.
 //!
 //! The rules:
 //!
-//! 1. Arguments that are not [`Arguments`] are `400`.
-//! 2. The agent declares its gateway ([`gateway`]), which is its own:
-//!    the gateway's image is of scope `instance`. It is kept by the name
-//!    the civilization's requests give it: the template's id, owned by
-//!    this agent.
+//! 1. Arguments that are not [`Arguments`] are `400`, and so is a
+//!    registration with no index, which is not an agent's.
+//! 2. The agent's gateway is the tool its `gateway` argument names, owned
+//!    by this very agent: the gateway's image is of scope `instance`, and
+//!    the agent's template lists it.
 //! 3. A second registration, whatever it carries, is `409`.
-//! 4. Otherwise `200`, declaring the gateway and nothing else, and
-//!    [`permissions`].
+//! 4. Otherwise `204`.
 //! 5. The watch on the gateway is begun then, beside the answer
 //!    ([`pump`](crate::pump)), and not waited for: the civilization reads
 //!    nothing the agent sends it until this answer is out.
 
-use std::sync::OnceLock;
-
 use axum::Json;
 use axum::http::StatusCode;
 use diverge_sdk::civilization::reference;
-use diverge_sdk::container_proxy::inside::register;
-use diverge_sdk::container_proxy::inside::register::response::Response;
-use diverge_sdk::shared::canonical;
-use diverge_sdk::shared::containers::dependencies::Template;
-use diverge_sdk::shared::containers::request::{Image, Reference, Which};
-use diverge_sdk::shared::permission::{Grant, tools};
+use diverge_sdk::container_proxy::inside::register::request::Request;
+use diverge_sdk::shared::containers::request::Which;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
+use tokio::sync::OnceCell;
 
 use crate::arguments::Arguments;
 
@@ -35,12 +27,12 @@ use crate::arguments::Arguments;
 struct Registered {
     /// The agent's gateway, as the civilization's requests name it.
     gateway: reference::Tool,
-    /// The agent's arguments.
-    arguments: Arguments,
+    /// Whether the agent takes structured decisions.
+    structured_decisions: bool,
 }
 
 /// The one registration.
-static REGISTERED: OnceLock<Registered> = OnceLock::new();
+static REGISTERED: OnceCell<Registered> = OnceCell::const_new();
 
 /// The agent's gateway; `None` before the registration.
 pub fn gateway_tool() -> Option<&'static reference::Tool> {
@@ -50,52 +42,7 @@ pub fn gateway_tool() -> Option<&'static reference::Tool> {
 /// Whether the agent takes structured decisions; `false` before the
 /// registration.
 pub fn structured_decisions() -> bool {
-    REGISTERED.get().is_some_and(|registered| registered.arguments.structured_decisions)
-}
-
-/// Diverge's own registry, as an image reference names it.
-const REGISTRY: &str = "registry.diverge.network";
-
-/// Where the gateway's releases are published there.
-const REPOSITORY: &str = "diverge/federated-citizen-gateway";
-
-/// The gateway this agent is for: the digest of the release of
-/// `federated-citizen-gateway` it was built against. The two images are
-/// released as a pair, the gateway first, and this is set to what that
-/// release published before the agent is released. Version 1.0.0.
-const GATEWAY_DIGEST: &str = "sha256:ac97b7b30fd5ddf534b2c4d90c0d5cec9b0ea41af26631d0c34ab5ee417d3cb8";
-
-/// The gateway template the agent declares: the gateway's image, with
-/// nothing beyond what it needs, no mount, no exposure, and no
-/// arguments. Every Federated Citizen agent declares the same template,
-/// and each has its own gateway of it.
-pub fn gateway() -> Template {
-    let image = Image { digest: GATEWAY_DIGEST.to_string(), references: vec![Reference { registry: REGISTRY.to_string(), name: REPOSITORY.to_string() }] };
-    Template {
-        image,
-        extra_memory: 0,
-        extra_disk: 0,
-        arguments: json!({}),
-        provider: None,
-        fuse_file_mounts: Vec::new(),
-        fuse_directory_mounts: Vec::new(),
-        agent_fuse_file_mounts: Vec::new(),
-        agent_fuse_directory_mounts: Vec::new(),
-        expose: Vec::new(),
-    }
-}
-
-/// A tool template's id, as the civilization names it: the lowercase
-/// hexadecimal SHA-256 of the canonical bytes of the template as it is
-/// hashed, its image's references absent.
-fn id(template: &Template) -> Result<String, serde_json::Error> {
-    Ok(hex::encode(Sha256::digest(canonical::bytes(&template.hashed())?)))
-}
-
-/// What the agent asks of the civilization: `api` over the tools it has,
-/// which is how it reaches its gateway.
-pub fn permissions() -> Vec<Grant> {
-    vec![Grant::Tools(tools::Permission::Over { actions: vec![tools::Over::Api], within: tools::Within::Attached })]
+    REGISTERED.get().is_some_and(|registered| registered.structured_decisions)
 }
 
 /// A refusal, with its kind and why.
@@ -103,42 +50,46 @@ fn refused(status: StatusCode, kind: &str, error: &str) -> (StatusCode, Json<Val
     (status, Json(json!({ "kind": kind, "error": error })))
 }
 
-/// `POST /register`: rules 1 to 5.
-pub async fn register(Json(request): Json<register::request::Request>) -> Result<(StatusCode, Json<Response>), (StatusCode, Json<Value>)> {
-    // Rule 1.
+/// Rules 1 and 2: what a registration gives.
+fn read(request: Request) -> Result<Registered, (StatusCode, Json<Value>)> {
     let arguments = serde_json::from_value::<Arguments>(request.arguments).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
     let Which::Index(index) = request.which else {
         return Err(refused(StatusCode::BAD_REQUEST, "which", "an agent is registered with its index"));
     };
-    // Rule 2.
-    let template = gateway();
-    let id = id(&template).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
     let own = reference::Agent::TemplateIndex { template: request.template, index };
-    // Rule 3.
-    let gateway = reference::Tool { template: id, owner: reference::Owner::Agent(own) };
-    if REGISTERED.set(Registered { gateway, arguments }).is_err() {
+    let gateway = reference::Tool { template: arguments.gateway, owner: reference::Owner::Agent(own) };
+    Ok(Registered { gateway, structured_decisions: arguments.structured_decisions })
+}
+
+/// `POST /register`: rules 1 to 5.
+pub async fn register(Json(request): Json<Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    if REGISTERED.set(read(request)?).is_err() {
         return Err(refused(StatusCode::CONFLICT, "registered", "the agent is registered, and it never changes"));
     }
     // Rule 5.
     tokio::spawn(crate::pump::pump());
-    // Rule 4.
-    Ok((StatusCode::OK, Json(Response { dependencies: vec![template], permissions: permissions() })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_gateway_takes_nothing_and_is_exposed_nowhere() {
-        let written = serde_json::to_value(gateway()).unwrap();
-        assert_eq!(written["arguments"], json!({}));
-        assert_eq!(written["image"]["references"], json!([{ "registry": "registry.diverge.network", "name": "diverge/federated-citizen-gateway" }]));
-        assert!(written.get("expose").is_none_or(|expose| expose == &json!([])));
+    fn registration(which: Value, arguments: Value) -> Request {
+        let mut request = json!({ "kind": "agent", "template": "9f2c", "image": { "digest": "sha256:aa", "references": [] }, "arguments": arguments });
+        request.as_object_mut().expect("an object").extend(which.as_object().expect("an object").clone());
+        serde_json::from_value(request).expect("a registration")
     }
 
     #[test]
-    fn permissions_are_these_and_no_more() {
-        assert_eq!(serde_json::to_value(permissions()).unwrap(), json!([{ "tools": { "actions": ["api"], "within": "attached" } }]));
+    fn the_gateway_is_the_one_named_and_this_agents_own() {
+        let registered = read(registration(json!({ "index": 3 }), json!({ "gateway": "66cc", "structured_decisions": true }))).unwrap_or_else(|_| panic!("a registration"));
+        assert!(registered.structured_decisions);
+        assert_eq!(serde_json::to_value(registered.gateway).expect("JSON"), json!({ "template": "66cc", "owner": { "agent": { "template": "9f2c", "index": 3 } } }));
+    }
+
+    #[test]
+    fn what_is_not_a_registration_of_it_is_400() {
+        assert_eq!(read(registration(json!({ "index": 3 }), json!({ "gateway": "66cc" }))).err().expect("refused").0, StatusCode::BAD_REQUEST);
     }
 }

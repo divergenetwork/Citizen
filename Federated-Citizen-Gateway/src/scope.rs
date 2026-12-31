@@ -9,11 +9,11 @@
 //! 2. **An exchange the scope did not answer is asked once more**, on a
 //!    new scope, except a tool call, which is never made twice. What the
 //!    agent's tools refuse is the answer, and is not asked again.
-//! 3. **Its notifications go to every passport listening** ([`NOTICES`]),
+//! 3. **Its notifications go to every passport listening** ([`notices`]),
 //!    as MCP writes them. When they end, the scope has ended: listeners
 //!    are told ([`Scope::ended`]), and connect again.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use diverge_sdk::civilization::endpoints::agents::connect;
 use diverge_sdk::provider::endpoints::containers::client::UnaryError;
@@ -21,8 +21,10 @@ use futures_util::StreamExt as _;
 use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ListResourcesResult, ListToolsResult, ReadResourceRequestParams, ReadResourceResult};
 use serde_json::Value;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, OnceCell, broadcast, watch};
 
+use crate::fault::{Fault, once_more, said};
+use crate::register::Agent;
 use crate::{civilization, register};
 
 /// The scope on the agent.
@@ -37,7 +39,13 @@ pub struct Scope {
 static SCOPE: Mutex<Option<Arc<Scope>>> = Mutex::const_new(None);
 
 /// Rule 3: the scope's notifications, to every passport listening.
-pub static NOTICES: LazyLock<broadcast::Sender<Value>> = LazyLock::new(|| broadcast::channel(256).0);
+pub async fn notices() -> &'static broadcast::Sender<Value> {
+    static NOTICES: OnceCell<broadcast::Sender<Value>> = OnceCell::const_new();
+    NOTICES.get_or_init(|| async { broadcast::channel(256).0 }).await
+}
+
+/// Why the agent is connected to.
+const USING: &str = "To use this agent's tools as it, for the agent connected to it.";
 
 /// The scope let go of, where it is still the one open.
 async fn gone(scope: &Arc<Scope>) {
@@ -51,6 +59,24 @@ async fn gone(scope: &Arc<Scope>) {
     let _ = scope.agent.disconnect().await;
 }
 
+/// Rule 1: a connect scope on `of`.
+async fn connect(of: &Agent) -> Result<connect::client::execute::ExecuteHandle, Fault> {
+    use connect::client::execute::ExecuteError;
+    const DOING: &str = "use this agent's tools";
+    let request = &connect::client::request::Frame { justification: Some(USING.to_string()), relay: None, agent: of.reference() };
+    once_more(|| async move {
+        let opened = civilization::sent(|handle| async move { connect::client::execute::execute(&handle, request).await }, |error| matches!(error, ExecuteError::Send(_))).await?;
+        opened.map_err(|error| match error {
+            ExecuteError::Unauthorized => Fault::refused(DOING, None),
+            ExecuteError::UnauthorizedWithMessage(message) => Fault::refused(DOING, Some(message)),
+            ExecuteError::UnauthorizedWithError(error) => Fault::undecided(DOING, &error),
+            ExecuteError::Civilization(error) => Fault::Failed(format!("the agent could not be connected to: {}", said(&error))),
+            error => Fault::Failed(format!("the agent could not be connected to: {error}")),
+        })
+    })
+    .await
+}
+
 /// Rule 1: the scope, opened where none is.
 pub async fn upstream() -> Result<Arc<Scope>, ErrorData> {
     let mut held = SCOPE.lock().await;
@@ -58,15 +84,7 @@ pub async fn upstream() -> Result<Arc<Scope>, ErrorData> {
         return Ok(Arc::clone(scope));
     }
     let registered = register::registered().ok_or_else(|| ErrorData::internal_error("the gateway is not registered", None))?;
-    let handle = civilization::handle().await.map_err(|why| ErrorData::internal_error(format!("the civilization was not reached: {why}"), None))?;
-    let request = connect::client::request::Frame { agent: registered.agent.reference(), relay: None };
-    let agent = match connect::client::execute::execute(&handle, &request).await {
-        Ok(agent) => agent,
-        Err(error) => {
-            civilization::forget().await;
-            return Err(ErrorData::internal_error(format!("the agent could not be connected to: {error}"), None));
-        }
-    };
+    let agent = connect(&registered.agent).await.map_err(|fault| ErrorData::internal_error(fault.to_string(), None))?;
     let scope = Arc::new(Scope { agent, ended: watch::Sender::new(false) });
     *held = Some(Arc::clone(&scope));
     tokio::spawn(notified(Arc::clone(&scope)));
@@ -77,8 +95,10 @@ pub async fn upstream() -> Result<Arc<Scope>, ErrorData> {
 async fn notified(scope: Arc<Scope>) {
     if let Ok(mut notifications) = scope.agent.notifications().await {
         while let Some(Ok(notification)) = notifications.next().await {
+            // One too large to be sent is let go.
+            let Some(notification) = notification else { continue };
             if let Ok(written) = serde_json::to_value(&notification) {
-                let _ = NOTICES.send(written);
+                let _ = notices().await.send(written);
             }
         }
     }

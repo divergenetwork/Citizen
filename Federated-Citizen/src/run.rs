@@ -6,7 +6,8 @@
 //!
 //! 1. A run while another is open is `409`, `busy`. A chat run or a
 //!    decision run while the passport is not connected is `502`,
-//!    `not_connected`, at once.
+//!    `not_connected`, at once; or `unauthorized`, with what the agent's
+//!    authorizer said, where it refused the agent its gateway.
 //! 2. **A chat run is answered only once the home agent's program has
 //!    accepted its messages**: they are delivered, and the run waits for
 //!    what became of them. `accepted` opens the run; `not_carried` and
@@ -60,8 +61,24 @@ fn unreached(refused: tool::Refused) -> Refusal {
             (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "not_connected", "error": "the citizen's passport is not connected" })))
         }
         tool::Refused::Answered(status, reason) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "status": status, "reason": reason }))),
-        tool::Refused::Unreached(why) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "reason": { "error": why } }))),
+        tool::Refused::Unauthorized(why) => unauthorized(&why),
+        tool::Refused::Undecided(why) | tool::Refused::Unreached(why) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "reason": { "error": why } }))),
     }
+}
+
+/// The agent's authorizer refused it its gateway, in these words.
+fn unauthorized(why: &str) -> Refusal {
+    (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "unauthorized", "error": why })))
+}
+
+/// Rule 1, for a run begun by a message or a decision.
+async fn not_opened(refused: Refused) -> Refusal {
+    if refused == Refused::NotConnected
+        && let Some(why) = pump::refusal().await
+    {
+        return unauthorized(&why);
+    }
+    not_begun(refused)
 }
 
 /// Rule 1.
@@ -144,7 +161,10 @@ fn stream(mut taken: Taken) -> Sse<impl Stream<Item = Result<Event, Infallible>>
 pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Refusal> {
     match request {
         run::request::Request::Chat { messages } => {
-            let taken = pump::chat().await.map_err(not_begun)?;
+            let taken = match pump::chat().await {
+                Ok(taken) => taken,
+                Err(refused) => return Err(not_opened(refused).await),
+            };
             let id = tool::deliver(taken.watch(), &messages).await.map_err(unreached)?;
             pump::delivering(taken.number(), id, parts(&messages)).await;
             reached(id, taken.generation()).await?;
@@ -154,7 +174,10 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
             if !register::structured_decisions() {
                 return Err(no_decisions());
             }
-            let taken = pump::decision(decision.key.clone()).await.map_err(not_begun)?;
+            let taken = match pump::decision(decision.key.clone()).await {
+                Ok(taken) => taken,
+                Err(refused) => return Err(not_opened(refused).await),
+            };
             let id = tool::decide(taken.watch(), &decision).await.map_err(unreached)?;
             pump::delivering(taken.number(), id, vec![asked(&decision)]).await;
             reached(id, taken.generation()).await?;

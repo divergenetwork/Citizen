@@ -16,7 +16,9 @@
 //!    ([`pump`](crate::pump)) as the chunks it is
 //!    ([`convert`](crate::convert)), in the watch's order.
 //! 4. The run ends at the first `idle` that is not from before its
-//!    latest messages, or when the watch ends.
+//!    latest messages, or when the watch ends. Where the agent's
+//!    authorizer refuses the watch, the run ends in a fatal notification
+//!    that says so.
 //! 5. A comment goes out on the stream when it is quiet, so the
 //!    connection is never idle for long; the proxy reads only data.
 //! 6. An enqueue goes into the open run: its user parts are put into the
@@ -37,7 +39,7 @@ use diverge_sdk::provider::endpoints::containers::agents::run::server::response:
 use futures_util::Stream;
 use serde_json::{Value, json};
 
-use crate::convert::Converted;
+use crate::convert::{Converted, notification};
 use crate::pump::{self, Handed};
 use crate::tool::{self, Refused};
 
@@ -49,7 +51,8 @@ fn refusal(refused: Refused) -> Refusal {
     match refused {
         Refused::Unregistered => (StatusCode::CONFLICT, Json(json!({ "kind": "unregistered", "error": "the agent is not registered" }))),
         Refused::Answered(status, reason) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "status": status, "reason": reason }))),
-        Refused::Unreached(why) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "reason": { "error": why } }))),
+        Refused::Unauthorized(why) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "unauthorized", "error": why }))),
+        Refused::Undecided(why) | Refused::Unreached(why) => (StatusCode::BAD_GATEWAY, Json(json!({ "kind": "gateway", "reason": { "error": why } }))),
     }
 }
 
@@ -70,6 +73,7 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
     let (mut handed, first) = match request {
         run::request::Request::Chat { messages } => {
             let handed = pump::begin(false).await.ok_or_else(busy)?;
+            pump::messaged();
             // Rule 2.
             pump::enqueued(tool::enqueue(&messages).await.map_err(refusal)?);
             (handed, parts(&messages))
@@ -82,16 +86,21 @@ pub async fn run(Json(request): Json<run::request::Request>) -> Result<Sse<impl 
         for chunk in &first {
             yield event(chunk);
         }
-        while let Some(Handed::Item(converted)) = handed.next().await {
-            match converted {
-                Converted::Chunks(chunks) => {
+        while let Some(next) = handed.next().await {
+            match next {
+                Handed::Item(Converted::Chunks(chunks)) => {
                     for chunk in &chunks {
                         yield event(chunk);
                     }
                 }
                 // Rule 4.
-                Converted::Idle(epoch) if pump::fresh(epoch) => break,
-                Converted::Idle(_) => {}
+                Handed::Item(Converted::Idle(epoch)) if pump::fresh(epoch) => break,
+                Handed::Item(Converted::Idle(_)) => {}
+                Handed::Unauthorized(why) => {
+                    yield event(&notification(json!({ "kind": "unauthorized", "error": why }), true));
+                    break;
+                }
+                Handed::Ended => break,
             }
         }
         // Over, so that the next run may begin at once, and what it did

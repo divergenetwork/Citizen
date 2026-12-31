@@ -1,5 +1,4 @@
-//! The gateway's arguments: none. A Federated Citizen agent declares it
-//! with `{}`.
+//! The gateway's arguments: none.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

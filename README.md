@@ -2,7 +2,7 @@
 
 Connect an agent of your own, running anywhere, into Diverge as a member of it. Claude Code, Codex or
 any agent that speaks MCP becomes a Diverge agent: it uses the tools Diverge gives it, receives the
-messages sent to it, and is bound by the permissions it is given. Connect several and they are part of
+messages sent to it, and answers as it. Connect several and they are part of
 Diverge together, and talk to each other through it.
 
 The `diverge` CLI is for running Diverge. External Citizen is for taking part in it.
@@ -31,14 +31,14 @@ and [Federated-Citizen-Passport/.diverge/DIVERGE.md](Federated-Citizen-Passport/
 | `Federated-Citizen-Passport` | `registry.diverge.network/diverge/federated-citizen-passport` | the tool your agent, at home, is the citizen through |
 | `Federated-Citizen-Consulate` | `registry.diverge.network/diverge/federated-citizen-consulate` | the tool an administrator makes and hands out citizens with, from home |
 
-Each image is released by hand, by its own workflow in `.github/workflows`. Each gateway is released
-before its agent: the agent names its gateway's digest (`GATEWAY_DIGEST` in `External-Citizen/src/register.rs`
-and `Federated-Citizen/src/register.rs`), which is set to what the gateway's release published before the
-agent is released. The passport names no other image. The consulate names the citizen's and the
-passport's digests (`CITIZEN_DIGEST` and `PASSPORT_DIGEST` in `Federated-Citizen-Consulate/src/diverge.rs`),
-so it is released after both.
+Each image is released by hand, by its own workflow in `.github/workflows`. Only the consulate names other
+images: the citizen, its gateway and its passport, by digest (`CITIZEN_DIGEST`, `CITIZEN_GATEWAY_DIGEST` and
+`PASSPORT_DIGEST` in `Federated-Citizen-Consulate/src/diverge.rs`), so it is released after them. See
+[RELEASE.md](RELEASE.md).
 
-`cargo clippy --workspace --all-targets` and `cargo test --workspace` need no civilization.
+`cargo clippy --workspace --all-targets` and `cargo test --workspace` need no civilization. The consulate's store is
+tested in a real Postgres only where one answers at `127.0.0.1:81`, where its container finds its own, and
+`CONSULATE_TEST_POSTGRES` is set.
 
 ## License
 

@@ -1,9 +1,8 @@
 //! The outside agent's MCP server, beneath `/api/mcp`: it is how an
 //! agent of your own is the gateway's Diverge agent.
 //!
-//! The agent declares the gateway with its API exposed on a provider,
-//! so `/api` has a public URL, and that URL's `/mcp` is this path. The
-//! rules:
+//! The gateway's template exposes its API on a provider, so `/api` has a
+//! public URL, and that URL's `/mcp` is this path. The rules:
 //!
 //! 1. **Every request carries `Authorization: Bearer <key>`**, the
 //!    gateway's key. One with none, or another, is `401`, before
@@ -18,7 +17,8 @@
 //!      open: a session of 2025-11-25 or before as it initializes, and a
 //!      `subscriptions/listen` stream of 2026-07-28 as it opens. Where
 //!      the scope cannot be opened, the initialize or the listen fails,
-//!      saying why, and the client may try again.
+//!      saying why, the authorizer's refusal among it, and the client may
+//!      try again.
 //!    - **The scope ending ends every outside listener**: each listen
 //!      stream fails, and each session is closed. A client that connects
 //!      again opens a new scope, so nothing is heard on a scope that is
@@ -79,16 +79,17 @@ use rmcp::service::{NotificationContext, RequestContext, SubscriptionContext};
 use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::session::{SessionId, SessionManager as _};
-use std::sync::OnceLock;
-use tokio::sync::{Mutex, watch};
-use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+use tokio::sync::{Mutex, OnceCell, watch};
+use rmcp::transport::StreamableHttpService;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
 use crate::inbox::notice;
 use crate::peers::PEERS;
-use crate::state::{INBOX, STORE, WATCH};
+use crate::state::{self, INBOX, STORE};
 use crate::watch::Item;
+use crate::fault::{Fault, once_more, said};
+use crate::register::Agent;
 use crate::{caller, civilization, register, special};
 
 /// The path of the server.
@@ -96,6 +97,9 @@ pub const PATH: &str = "/api/mcp";
 
 /// How long the scope is kept with no request (rule 2).
 pub const IDLE: Duration = Duration::from_secs(300);
+
+/// Why the agent is connected to.
+const USING: &str = "To use this agent's tools as it, for the agent connected to it.";
 
 /// What the server tells a client of itself.
 const INSTRUCTIONS: &str = "You are a Diverge agent: a member of a Diverge network, with the tools it gives you and the messages it sends you. \
@@ -145,7 +149,7 @@ async fn refresh_resources(scope: &Scope) {
 }
 
 /// The outside sessions, to close them by when the scope ends (rule 2).
-static SESSIONS: OnceLock<Arc<LocalSessionManager>> = OnceLock::new();
+static SESSIONS: OnceCell<Arc<LocalSessionManager>> = OnceCell::const_new();
 
 /// The open scope.
 static SCOPE: tokio::sync::Mutex<Option<Arc<Scope>>> = tokio::sync::Mutex::const_new(None);
@@ -154,7 +158,7 @@ static SCOPE: tokio::sync::Mutex<Option<Arc<Scope>>> = tokio::sync::Mutex::const
 pub fn routes() -> Router {
     let sessions = crate::sessions();
     let _ = SESSIONS.set(Arc::clone(&sessions));
-    let served = StreamableHttpService::new(|| Ok(Proxy), sessions, StreamableHttpServerConfig::default());
+    let served = StreamableHttpService::new(|| Ok(Proxy), sessions, crate::unlimited());
     Router::new().nest_service(PATH, served).layer(axum::middleware::from_fn(keyed))
 }
 
@@ -195,6 +199,24 @@ async fn gone(scope: &Arc<Scope>) {
     let _ = scope.agent.disconnect().await;
 }
 
+/// Rule 2: a connect scope on `of`.
+async fn connect(of: &Agent) -> Result<connect::client::execute::ExecuteHandle, Fault> {
+    use connect::client::execute::ExecuteError;
+    const DOING: &str = "use this agent's tools";
+    let request = &connect::client::request::Frame { justification: Some(USING.to_string()), relay: None, agent: of.reference() };
+    once_more(|| async move {
+        let opened = civilization::sent(|handle| async move { connect::client::execute::execute(&handle, request).await }, |error| matches!(error, ExecuteError::Send(_))).await?;
+        opened.map_err(|error| match error {
+            ExecuteError::Unauthorized => Fault::refused(DOING, None),
+            ExecuteError::UnauthorizedWithMessage(message) => Fault::refused(DOING, Some(message)),
+            ExecuteError::UnauthorizedWithError(error) => Fault::undecided(DOING, &error),
+            ExecuteError::Civilization(error) => Fault::Failed(format!("the agent could not be connected to: {}", said(&error))),
+            error => Fault::Failed(format!("the agent could not be connected to: {error}")),
+        })
+    })
+    .await
+}
+
 /// Rule 2: the scope, opened where none is.
 async fn upstream() -> Result<Arc<Scope>, ErrorData> {
     let mut held = SCOPE.lock().await;
@@ -203,15 +225,7 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
         return Ok(Arc::clone(scope));
     }
     let registered = register::registered().ok_or_else(|| ErrorData::internal_error("the gateway is not registered", None))?;
-    let handle = civilization::handle().await.map_err(|why| ErrorData::internal_error(format!("the civilization was not reached: {why}"), None))?;
-    let request = connect::client::request::Frame { agent: registered.agent.reference(), relay: None };
-    let agent = match connect::client::execute::execute(&handle, &request).await {
-        Ok(agent) => agent,
-        Err(error) => {
-            civilization::forget().await;
-            return Err(ErrorData::internal_error(format!("the agent could not be connected to: {error}"), None));
-        }
-    };
+    let agent = connect(&registered.agent).await.map_err(|fault| ErrorData::internal_error(fault.to_string(), None))?;
     let scope = Arc::new(Scope { agent, used: Mutex::new(Instant::now()), ended: watch::Sender::new(false), tools: Mutex::new(None), resources: Mutex::new(None) });
     *held = Some(Arc::clone(&scope));
     // Rule 8: the lists made ready before anyone asks.
@@ -231,6 +245,8 @@ async fn upstream() -> Result<Arc<Scope>, ErrorData> {
 async fn notified(scope: Arc<Scope>) {
     if let Ok(mut notifications) = scope.agent.notifications().await {
         while let Some(Ok(notification)) = notifications.next().await {
+            // One too large to be sent is let go.
+            let Some(notification) = notification else { continue };
             match notification {
                 // Rule 8: the list is listed again first, and the change
                 // said once it is held, so that every client's next list
@@ -420,7 +436,7 @@ impl ServerHandler for Proxy {
 
     /// Rules 2, 3 and 6.
     async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
-        let _busy = WATCH.busy();
+        let _busy = state::watch().await.busy();
         let mut tools = match tools().await {
             Ok(tools) => tools,
             // The gateway's own tools all the same: the messages are
@@ -440,20 +456,21 @@ impl ServerHandler for Proxy {
         let arguments = request.arguments.unwrap_or_default();
         // Rules 3 and 6.
         if special::special(&request.name) {
-            let _busy = (request.name != special::WAIT_OPEN_NEXT_MESSAGE).then(|| WATCH.busy());
+            let watch = state::watch().await;
+            let _busy = (request.name != special::WAIT_OPEN_NEXT_MESSAGE).then(|| watch.busy());
             return Ok(CallToolResponse::from(special::call(&request.name, arguments).await));
         }
-        let _busy = WATCH.busy();
+        let _busy = state::watch().await.busy();
         let begun = INBOX.begin().await;
         let name = request.name;
         // Rule 4.
         let call = numbered("call");
-        WATCH.emit(Item::ToolCall { call: call.clone(), name: name.to_string(), arguments: Value::Object(arguments.clone()) });
+        state::watch().await.emit(Item::ToolCall { call: call.clone(), name: name.to_string(), arguments: Value::Object(arguments.clone()) });
         // Rule 7.
         let token = PEERS.call(context.meta.get_progress_token(), context.peer.clone()).await;
         let called: Result<CallToolResult, ErrorData> = ask!(false, |scope| scope.agent.call_tool(carried(CallToolRequestParams::new(name.clone()).with_arguments(arguments.clone()), token.clone())));
         PEERS.called(token).await;
-        WATCH.emit(Item::ToolResult { call, result: called.as_ref().map(written).unwrap_or_else(failed) });
+        state::watch().await.emit(Item::ToolResult { call, result: called.as_ref().map(written).unwrap_or_else(failed) });
         // Rule 5.
         let result = called?;
         let count = INBOX.announce(begun).await;
@@ -462,7 +479,7 @@ impl ServerHandler for Proxy {
 
     /// Rules 2 and 6.
     async fn list_resources(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
-        let _busy = WATCH.busy();
+        let _busy = state::watch().await.busy();
         Ok(ListResourcesResult::with_all_items(resources().await?))
     }
 
@@ -473,10 +490,10 @@ impl ServerHandler for Proxy {
 
     /// Rules 2, 4 and 6.
     async fn read_resource(&self, request: ReadResourceRequestParams, context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
-        let _busy = WATCH.busy();
+        let _busy = state::watch().await.busy();
         let uri = request.uri;
         let call = numbered("read");
-        WATCH.emit(Item::ToolCall { call: call.clone(), name: "resources/read".to_string(), arguments: json!({ "uri": uri }) });
+        state::watch().await.emit(Item::ToolCall { call: call.clone(), name: "resources/read".to_string(), arguments: json!({ "uri": uri }) });
         // Rule 7.
         let token = PEERS.call(context.meta.get_progress_token(), context.peer.clone()).await;
         let read: Result<_, ErrorData> = ask!(true, |scope| scope.agent.read_resource(carried(ReadResourceRequestParams::new(uri.clone()), token.clone())));
@@ -485,7 +502,7 @@ impl ServerHandler for Proxy {
             Ok(read) => written(&CallToolResult::success(read.contents.iter().cloned().map(|contents| ContentBlock::Resource(EmbeddedResource::new(contents))).collect())),
             Err(error) => failed(error),
         };
-        WATCH.emit(Item::ToolResult { call, result });
+        state::watch().await.emit(Item::ToolResult { call, result });
         Ok(ReadResourceResponse::from(read?))
     }
 }

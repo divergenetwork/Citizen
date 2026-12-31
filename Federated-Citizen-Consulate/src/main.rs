@@ -7,15 +7,18 @@
 //! citizen on its civilization by relay, and its passport here; it hands
 //! a passport to one agent at a time, takes it back, deletes both, and
 //! brings its record up to date whenever it lists ([`consulate`],
-//! [`mcp`]).
+//! [`mcp`]). It is the authorizer of the passports it makes
+//! ([`authorizer`]).
 //!
 //! `federated-citizen-consulate` serves; `federated-citizen-consulate
 //! --schema` prints the JSON Schema of its arguments.
 
 mod arguments;
+mod authorizer;
 mod civilization;
 mod consulate;
 mod diverge;
+mod fault;
 mod mcp;
 mod register;
 mod store;
@@ -61,9 +64,20 @@ fn sessions() -> Arc<LocalSessionManager> {
     Arc::new(sessions)
 }
 
+/// An MCP server that takes a request of any size the civilization lets
+/// through.
+fn unlimited() -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default().with_max_request_body_bytes(usize::MAX)
+}
+
 async fn serve() -> Result<(), String> {
-    let served = StreamableHttpService::new(|| Ok(mcp::Server), sessions(), StreamableHttpServerConfig::default());
-    let app = axum::Router::new().route("/register", post(register::register)).nest_service("/mcp", served);
+    let served = StreamableHttpService::new(|| Ok(mcp::Server), sessions(), unlimited());
+    let app = axum::Router::new()
+        .route("/register", post(register::register))
+        .route("/authorizer", post(authorizer::authorize))
+        .nest_service("/mcp", served)
+        // As above: a message a passport asks to send is put to it whole.
+        .layer(axum::extract::DefaultBodyLimit::disable());
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], diverge_sdk::container_proxy::inside::port()));
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;
     axum::serve(listener, app).await.map_err(|error| error.to_string())

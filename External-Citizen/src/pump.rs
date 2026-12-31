@@ -4,16 +4,18 @@
 //! The rules:
 //!
 //! 1. The watch ([`tool::begin`]) is opened at registration and read
-//!    for as long as it lasts. When it ends, or is refused, it is opened
-//!    again after [`EVERY`].
+//!    for as long as it lasts. When it ends, or could not be opened, it is
+//!    opened again after [`EVERY`]. Where the agent's authorizer refuses
+//!    it, it is not opened again until the agent is next sent a message
+//!    ([`messaged`]).
 //! 2. What the watch says goes to the agent's run where one is open.
 //!    With none open, an `idle` with nothing held is dropped; anything
 //!    else is held, at most [`HELD`] of it, the oldest let go, and a run
 //!    of the agent's own is asked for ([`Client::autonomous`]), once
 //!    until a run begins.
 //! 3. A run that begins takes everything held. A run of the agent's own
-//!    that finds nothing held, and a run whose watch ends, are told so,
-//!    and end ([`run`](crate::run)).
+//!    that finds nothing held, and a run whose watch ends or is refused,
+//!    are told so, and end ([`run`](crate::run)).
 //! 4. What a run was handed and did not read, when it ends however it
 //!    ends, is held again, first, but for an `idle` with nothing before
 //!    it; and where anything is held again, a run is asked for, as in
@@ -35,10 +37,11 @@ use std::time::Duration;
 use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::provider::endpoints::containers::agents::run::server::response::AgenticLoopChunk;
 use futures_util::StreamExt as _;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::convert::{self, Converted};
-use crate::tool;
+use crate::tool::{self, Refused};
+use crate::civilization;
 
 /// How long after a watch ends another is opened (rule 1).
 pub const EVERY: Duration = Duration::from_secs(3);
@@ -52,6 +55,9 @@ pub enum Handed {
     Item(Converted),
     /// The watch ended (rule 3).
     Ended,
+    /// The watch was refused by the agent's authorizer, in these words
+    /// (rule 3).
+    Unauthorized(String),
 }
 
 /// Where what the watch says goes.
@@ -68,6 +74,34 @@ static ROUTE: Mutex<Route> = Mutex::const_new(Route { current: None, held: VecDe
 
 /// Rule 5: the number the latest enqueue answered.
 static FLOOR: AtomicU64 = AtomicU64::new(0);
+
+/// Rule 1: how many times the agent was sent something.
+static MESSAGED: AtomicU64 = AtomicU64::new(0);
+
+/// Rule 1: told that the agent was sent something.
+static SENT: Notify = Notify::const_new();
+
+/// Rule 1: the agent was sent something, so a watch refused before is
+/// opened again.
+pub fn messaged() {
+    MESSAGED.fetch_add(1, Ordering::SeqCst);
+    SENT.notify_waiters();
+}
+
+/// Rule 1: until the agent has been sent something more than `before`
+/// times.
+async fn until_messaged(before: u64) {
+    loop {
+        // Listening before looking, so that none is missed between.
+        let sent = SENT.notified();
+        tokio::pin!(sent);
+        sent.as_mut().enable();
+        if MESSAGED.load(Ordering::SeqCst) != before {
+            return;
+        }
+        sent.await;
+    }
+}
 
 /// Rule 5: an enqueue answered `epoch`.
 pub fn enqueued(epoch: u64) {
@@ -90,20 +124,32 @@ fn data(event: &[u8]) -> Option<String> {
 /// Rule 1: the watch, opened and read, for as long as the agent lives.
 pub async fn pump() {
     loop {
-        if let Ok(mut answers) = tool::begin().await {
-            // What has come down and is not yet a whole event.
-            let mut buffer: Vec<u8> = Vec::new();
-            while let Some(Ok(Frame::Body(bytes))) = answers.next().await {
-                buffer.extend_from_slice(&bytes);
-                while let Some(at) = buffer.windows(2).position(|pair| pair == b"\n\n") {
-                    let event: Vec<u8> = buffer.drain(..at + 2).collect();
-                    if let Some(data) = data(&event) {
-                        hand(convert::convert(&data)).await;
+        // Before the asking, so that a message that comes while it is
+        // refused is one to ask again for.
+        let before = MESSAGED.load(Ordering::SeqCst);
+        match tool::begin().await {
+            Ok(mut answers) => {
+                // What has come down and is not yet a whole event.
+                let mut buffer: Vec<u8> = Vec::new();
+                while let Some(Ok(Frame::Body(bytes))) = answers.next().await {
+                    buffer.extend_from_slice(&bytes);
+                    while let Some(at) = buffer.windows(2).position(|pair| pair == b"\n\n") {
+                        let event: Vec<u8> = buffer.drain(..at + 2).collect();
+                        if let Some(data) = data(&event) {
+                            hand(convert::convert(&data)).await;
+                        }
                     }
                 }
             }
+            Err(Refused::Unauthorized(why)) => {
+                eprintln!("watch: {why}");
+                ended(Handed::Unauthorized(why)).await;
+                until_messaged(before).await;
+                continue;
+            }
+            Err(_) => {}
         }
-        ended().await;
+        ended(Handed::Ended).await;
         tokio::time::sleep(EVERY).await;
     }
 }
@@ -141,17 +187,17 @@ async fn ask(mut route: tokio::sync::MutexGuard<'_, Route>) {
     }
     route.asked = true;
     drop(route);
-    if tool::client().autonomous().await.is_err() {
+    if civilization::client().await.autonomous().await.is_err() {
         ROUTE.lock().await.asked = false;
     }
 }
 
-/// Rule 3: the watch ended.
-async fn ended() {
+/// Rule 3: the watch ended, or was refused, as `last` says.
+async fn ended(last: Handed) {
     let mut route = ROUTE.lock().await;
     route.held.clear();
     if let Some(current) = route.current.take() {
-        let _ = current.send(Handed::Ended);
+        let _ = current.send(last);
     }
 }
 
@@ -198,7 +244,7 @@ impl Drop for Taken {
             match handed {
                 Handed::Item(converted) => unread.push(converted),
                 // Nothing held outlives the watch it came from.
-                Handed::Ended => {
+                Handed::Ended | Handed::Unauthorized(_) => {
                     unread.clear();
                     break;
                 }
@@ -218,5 +264,24 @@ impl Drop for Taken {
             route.held.truncate(HELD);
             ask(route).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_watch_refused_waits_for_a_message_and_misses_none() {
+        let before = MESSAGED.load(Ordering::SeqCst);
+        let waiting = tokio::spawn(until_messaged(before));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiting.is_finished(), "nothing was sent");
+        messaged();
+        waiting.await.expect("woken");
+        // One that came while the watch was being refused.
+        until_messaged(before).await;
     }
 }

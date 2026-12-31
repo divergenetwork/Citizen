@@ -58,18 +58,21 @@
 //!     the run. `dropped`, or the run ending, lets it go unshown. Where the
 //!     landing comes before the run knows the delivery's id, it is kept,
 //!     one, until it does.
+//! 13. **A watch the agent's authorizer refuses is not opened again by
+//!     itself.** It is opened again once the agent is next sent something,
+//!     whose run fails with the refusal ([`refusal`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::provider::endpoints::containers::agents::run::server::response::AgenticLoopChunk;
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, mpsc, oneshot, watch};
 
 use crate::convert::{self, Converted, Delivery};
+use crate::civilization;
 use crate::tool;
 
 /// How long after a watch ends another is opened.
@@ -643,7 +646,28 @@ impl Route {
 static ROUTE: Mutex<Option<Route>> = Mutex::const_new(None);
 
 /// Rule 9: the watch to end, by its number.
-static ENDED: LazyLock<watch::Sender<Option<u64>>> = LazyLock::new(|| watch::Sender::new(None));
+async fn ended() -> &'static watch::Sender<Option<u64>> {
+    static ENDED: OnceCell<watch::Sender<Option<u64>>> = OnceCell::const_new();
+    ENDED.get_or_init(|| async { watch::Sender::new(None) }).await
+}
+
+/// Rule 13: the refusal of the watch, in the authorizer's words, until a
+/// message is sent to the agent.
+static REFUSAL: Mutex<Option<String>> = Mutex::const_new(None);
+
+/// Rule 13: told as [`REFUSAL`] is taken.
+static SENT: Notify = Notify::const_new();
+
+/// Rule 13: the refusal of the watch, where that is why the agent is not
+/// connected: taken by what the agent was sent, which has the watch opened
+/// again.
+pub async fn refusal() -> Option<String> {
+    let refusal = REFUSAL.lock().await.take();
+    if refusal.is_some() {
+        SENT.notify_one();
+    }
+    refusal
+}
 
 /// `work` done on everything here, and what is then to be done, done.
 async fn with<T>(work: impl FnOnce(&mut Route) -> T) -> T {
@@ -679,7 +703,7 @@ async fn acknowledge(ack: Ack) {
         Err(tool::Refused::Answered(_, reason)) if reason.get("kind").and_then(Value::as_str) == Some("stale_watch") => {}
         Err(_) => {
             if with(|route| route.unacknowledged(watch)).await {
-                ENDED.send_replace(Some(watch));
+                ended().await.send_replace(Some(watch));
             }
         }
     }
@@ -695,9 +719,18 @@ fn data(event: &[u8]) -> Option<String> {
 
 /// Rule 1: the watch, opened and read, for as long as the agent lives.
 pub async fn pump() {
-    let mut ended = ENDED.subscribe();
+    let mut ended = ended().await.subscribe();
     loop {
-        if let Ok(mut answers) = tool::watch().await {
+        let watched = tool::watch().await;
+        // Rule 13.
+        if let Err(tool::Refused::Unauthorized(why)) = watched {
+            eprintln!("watch: {why}");
+            with(|route| route.reset(&why)).await;
+            *REFUSAL.lock().await = Some(why);
+            SENT.notified().await;
+            continue;
+        }
+        if let Ok(mut answers) = watched {
             let mut buffer: Vec<u8> = Vec::new();
             let mut mine: Option<u64> = None;
             loop {
@@ -729,7 +762,7 @@ pub async fn pump() {
 /// or none is wanted.
 async fn asked() {
     loop {
-        if tool::client().autonomous().await.is_ok() {
+        if civilization::client().await.autonomous().await.is_ok() {
             return;
         }
         tokio::time::sleep(AGAIN).await;

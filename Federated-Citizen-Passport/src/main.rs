@@ -13,6 +13,7 @@
 
 mod arguments;
 mod civilization;
+mod fault;
 mod link;
 mod mcp;
 mod peers;
@@ -61,9 +62,17 @@ fn sessions() -> Arc<LocalSessionManager> {
     Arc::new(sessions)
 }
 
+/// An MCP server that takes a request of any size the civilization lets
+/// through.
+fn unlimited() -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default().with_max_request_body_bytes(usize::MAX)
+}
+
 async fn serve() -> Result<(), String> {
-    let served = StreamableHttpService::new(|| Ok(mcp::Passport), sessions(), StreamableHttpServerConfig::default());
-    let app = axum::Router::new().route("/register", post(register::register)).nest_service("/mcp", served);
+    let served = StreamableHttpService::new(|| Ok(mcp::Passport), sessions(), unlimited());
+    let app = axum::Router::new().route("/register", post(register::register)).nest_service("/mcp", served)
+        // As above.
+        .layer(axum::extract::DefaultBodyLimit::disable());
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], diverge_sdk::container_proxy::inside::port()));
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address} could not be bound: {error}"))?;
     axum::serve(listener, app).await.map_err(|error| error.to_string())

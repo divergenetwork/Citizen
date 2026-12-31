@@ -1,8 +1,8 @@
 //! External Citizen: the agent that stands inside Diverge for an agent of your
 //! own, running anywhere.
 //!
-//! The agent declares its gateway ([`register`]), one of its own, whose
-//! API is exposed at a public URL. The outside agent reaches Diverge
+//! The agent has a gateway of its own, which its template lists and its
+//! arguments name ([`register`]), and whose API is at a public URL. The outside agent reaches Diverge
 //! there, by MCP. The agent holds a watch on the gateway for its whole
 //! life ([`pump`]), and emits what the outside agent does in its runs
 //! ([`run`]): its regular tool calls with their results, and what it
@@ -13,6 +13,7 @@
 //! arguments.
 
 mod arguments;
+mod civilization;
 mod convert;
 mod pump;
 mod register;
@@ -53,7 +54,9 @@ async fn serve() {
     let app = axum::Router::new()
         .route("/register", axum::routing::post(register::register))
         .route("/run", axum::routing::post(run::run))
-        .route("/enqueue", axum::routing::post(run::enqueue));
+        .route("/enqueue", axum::routing::post(run::enqueue))
+        // A message is of any size the civilization lets through.
+        .layer(axum::extract::DefaultBodyLimit::disable());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", diverge_sdk::container_proxy::inside::port())).await.expect("the port could not be bound");
     axum::serve(listener, app).await.expect("the server stopped unexpectedly");
 }

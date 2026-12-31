@@ -1,5 +1,4 @@
-//! `POST /register`: who the gateway is, once, and what it asks of the
-//! civilization.
+//! `POST /register`: who the gateway is, once.
 //!
 //! The rules:
 //!
@@ -8,18 +7,15 @@
 //!    registration that says it is owned by anything but an agent is
 //!    `400`.
 //! 3. A second registration, whatever it carries, is `409`.
-//! 4. Otherwise `200`, declaring no dependency, and [`permissions`].
-
-use std::sync::OnceLock;
+//! 4. Otherwise `204`.
 
 use axum::Json;
 use axum::http::StatusCode;
 use diverge_sdk::civilization::{key, reference};
 use diverge_sdk::container_proxy::inside::register;
-use diverge_sdk::container_proxy::inside::register::response::Response;
 use diverge_sdk::shared::containers::request::Which;
-use diverge_sdk::shared::permission::{Grant, agents};
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 
 use crate::arguments::Arguments;
 
@@ -47,17 +43,11 @@ pub struct Registered {
 }
 
 /// The one registration.
-static REGISTERED: OnceLock<Registered> = OnceLock::new();
+static REGISTERED: OnceCell<Registered> = OnceCell::const_new();
 
 /// The registration; `None` before it.
 pub fn registered() -> Option<&'static Registered> {
     REGISTERED.get()
-}
-
-/// What the gateway asks of the civilization, over the agent that has it:
-/// `get`, for `whoami`, and `connect`, to use its tools as it.
-pub fn permissions() -> Vec<Grant> {
-    vec![Grant::Agents(agents::Permission::Over { actions: vec![agents::Over::Get, agents::Over::Connect], within: agents::Within::Attached })]
 }
 
 /// A refusal, with its kind and why.
@@ -74,7 +64,7 @@ pub fn owner(which: &Which) -> Option<Agent> {
 }
 
 /// `POST /register`: rules 1 to 4.
-pub async fn register(Json(request): Json<register::request::Request>) -> Result<(StatusCode, Json<Response>), (StatusCode, Json<Value>)> {
+pub async fn register(Json(request): Json<register::request::Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     // Rule 1.
     serde_json::from_value::<Arguments>(request.arguments).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
     // Rule 2.
@@ -85,17 +75,12 @@ pub async fn register(Json(request): Json<register::request::Request>) -> Result
     if REGISTERED.set(Registered { agent }).is_err() {
         return Err(refused(StatusCode::CONFLICT, "registered", "the gateway is registered, and it never changes"));
     }
-    Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions: permissions() })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn permissions_are_these_and_no_more() {
-        assert_eq!(serde_json::to_value(permissions()).unwrap(), json!([{ "agents": { "actions": ["get", "connect"], "within": "attached" } }]));
-    }
 
     #[test]
     fn only_an_agent_owns_it() {

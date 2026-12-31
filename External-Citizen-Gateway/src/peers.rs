@@ -24,22 +24,21 @@
 //! for the program in its container.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use rmcp::RoleServer;
 use rmcp::model::{ProgressToken, ServerNotification};
 use rmcp::service::{Peer, SubscriptionSendError, SubscriptionSink};
 use rmcp::transport::streamable_http_server::session::SessionId;
-use tokio::sync::Mutex;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
 /// Every session, listen stream and call in flight of the gateway's
 /// MCP server.
-pub static PEERS: LazyLock<Peers> = LazyLock::new(Peers::default);
+pub static PEERS: Peers = Peers { inner: Mutex::const_new(None) };
 
 /// The registry, each entry by an id minted when it entered.
-#[derive(Default)]
 pub struct Peers {
-    inner: Mutex<Registry>,
+    /// None until it is first used.
+    inner: Mutex<Option<Registry>>,
 }
 
 #[derive(Default)]
@@ -60,10 +59,15 @@ impl Registry {
 }
 
 impl Peers {
+    /// The registry, locked.
+    async fn registry(&self) -> MappedMutexGuard<'_, Registry> {
+        MutexGuard::map(self.inner.lock().await, |registry| registry.get_or_insert_with(Registry::default))
+    }
+
     /// A session's peer, once it has initialized, with the session's id:
     /// rules 1 and 3.
     pub async fn insert(&self, peer: Peer<RoleServer>, session: Option<SessionId>) {
-        let mut registry = self.inner.lock().await;
+        let mut registry = self.registry().await;
         registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
         let id = registry.mint();
         registry.peers.insert(id, (peer, session));
@@ -72,7 +76,7 @@ impl Peers {
     /// Whether anyone listens: a session whose transport is open, or a
     /// listen stream. Sessions closed are dropped.
     pub async fn listened(&self) -> bool {
-        let mut registry = self.inner.lock().await;
+        let mut registry = self.registry().await;
         registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
         !registry.peers.is_empty() || !registry.sinks.is_empty()
     }
@@ -80,13 +84,13 @@ impl Peers {
     /// Every session let go of, for its notifications ended: their ids, to
     /// close them by, so that their clients connect again.
     pub async fn drop_sessions(&self) -> Vec<SessionId> {
-        self.inner.lock().await.peers.drain().filter_map(|(_, (_, session))| session).collect()
+        self.registry().await.peers.drain().filter_map(|(_, (_, session))| session).collect()
     }
 
     /// A listen stream's sink: its id, to let it go by when the stream
     /// ends. Rule 2.
     pub async fn listen(&self, sink: SubscriptionSink) -> u64 {
-        let mut registry = self.inner.lock().await;
+        let mut registry = self.registry().await;
         let id = registry.mint();
         registry.sinks.insert(id, sink);
         id
@@ -94,22 +98,21 @@ impl Peers {
 
     /// A listen stream ended: rule 2.
     pub async fn unlisten(&self, id: u64) {
-        self.inner.lock().await.sinks.remove(&id);
+        self.registry().await.sinks.remove(&id);
     }
-
 
     /// A call or read in flight, its progress sent to its own request
     /// until it ends: rule 5. Nothing is registered without a token.
     pub async fn call(&self, token: Option<ProgressToken>, peer: Peer<RoleServer>) -> Option<ProgressToken> {
         let token = token?;
-        self.inner.lock().await.calls.insert(token.clone(), peer);
+        self.registry().await.calls.insert(token.clone(), peer);
         Some(token)
     }
 
     /// The call of `token` ended: rule 5.
     pub async fn called(&self, token: Option<ProgressToken>) {
         if let Some(token) = token {
-            self.inner.lock().await.calls.remove(&token);
+            self.registry().await.calls.remove(&token);
         }
     }
 
@@ -117,7 +120,7 @@ impl Peers {
     /// call it is about: rules 4 and 5.
     pub async fn broadcast(&self, notification: ServerNotification) {
         let (peers, sinks) = {
-            let mut registry = self.inner.lock().await;
+            let mut registry = self.registry().await;
             if let ServerNotification::ProgressNotification(progress) = &notification
                 && let Some(peer) = registry.calls.get(&progress.params.progress_token).cloned()
             {
@@ -141,7 +144,7 @@ impl Peers {
         let (failed, gone) = futures_util::future::join(futures_util::future::join_all(to_peers), futures_util::future::join_all(to_sinks)).await;
         let (failed, gone): (Vec<u64>, Vec<u64>) = (failed.into_iter().flatten().collect(), gone.into_iter().flatten().collect());
         if !failed.is_empty() || !gone.is_empty() {
-            let mut registry = self.inner.lock().await;
+            let mut registry = self.registry().await;
             for id in failed {
                 registry.peers.remove(&id);
             }

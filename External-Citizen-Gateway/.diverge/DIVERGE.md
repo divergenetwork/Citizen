@@ -6,15 +6,12 @@
   "schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Arguments",
-    "description": "Whom the gateway may ask to connect an agent of their own. An External Citizen\nagent gives it its own `requests`.",
+    "description": "Whom the gateway asks to connect an agent of their own. Required, and any\nother member is refused.",
     "type": "object",
     "properties": {
       "requests": {
-        "description": "Whom the gateway may ask, once, to connect an agent of their own\nto it: the request holds the MCP server's URL and its key, which\nlet whoever has them act as this agent. A list of none asks\nnobody.",
-        "type": "array",
-        "items": {
-          "$ref": "#/$defs/Request"
-        }
+        "description": "Who is asked, once, to connect an agent of their own. The request\nholds the MCP server's URL and its key, which let whoever has them\nact as this agent. With every list empty, nobody is asked.",
+        "$ref": "#/$defs/Requests"
       }
     },
     "additionalProperties": false,
@@ -23,94 +20,75 @@
     ],
     "examples": [
       {
-        "requests": [
-          {
-            "accounts": {
-              "identities": [
-                {
-                  "issuer": "https://identity.diverge.network",
-                  "subject": "ronald.admin"
-                }
-              ]
-            }
+        "requests": {
+          "accounts": {
+            "identities": [
+              {
+                "issuer": "https://identity.diverge.network",
+                "subject": "ronald.admin"
+              }
+            ],
+            "tags": []
+          },
+          "agents": {
+            "instances": [],
+            "tags": []
+          },
+          "tools": {
+            "instances": [],
+            "tags": []
           }
-        ]
+        }
       }
     ],
     "$defs": {
-      "Request": {
-        "description": "Some of what a civilization has that the gateway may make a request of:\nan object of one member, named for the kind, whose value is how far\ninto the kind it reaches, as `{\"accounts\": \"any\"}` or `{\"agents\":\n{\"any_tags\": [\"oncall\"]}}`.",
-        "oneOf": [
-          {
-            "description": "Accounts, which are people at their viewers: `\"any\"`, a list as\n`{\"identities\": [{\"issuer\": \"…\", \"subject\": \"…\"}]}`, or tags.",
-            "type": "object",
-            "properties": {
-              "accounts": {
-                "$ref": "#/$defs/Reach_AccountsListed"
-              }
-            },
-            "required": [
-              "accounts"
-            ],
-            "additionalProperties": false
+      "Requests": {
+        "description": "Who is asked. Every member is required.",
+        "type": "object",
+        "properties": {
+          "accounts": {
+            "description": "The accounts: people, and programs that act as one.",
+            "$ref": "#/$defs/Accounts"
           },
-          {
-            "description": "Agents: `\"any\"`, `\"attached\"`, which is the agent the gateway is\nof, a list as `{\"agents\": [{\"template\": \"…\", \"index\": 0}]}`, or\ntags.",
-            "type": "object",
-            "properties": {
-              "agents": {
-                "$ref": "#/$defs/AgentsWithin"
-              }
-            },
-            "required": [
-              "agents"
-            ],
-            "additionalProperties": false
+          "agents": {
+            "description": "The agents.",
+            "$ref": "#/$defs/Agents"
           },
-          {
-            "description": "Tools: `\"any\"`, a list as `{\"tools\": [{\"template\": \"…\",\n\"owner\": \"template\"}]}`, or tags.",
-            "type": "object",
-            "properties": {
-              "tools": {
-                "$ref": "#/$defs/ToolsWithin"
-              }
-            },
-            "required": [
-              "tools"
-            ],
-            "additionalProperties": false
+          "tools": {
+            "description": "The tools.",
+            "$ref": "#/$defs/Tools"
           }
+        },
+        "additionalProperties": false,
+        "required": [
+          "accounts",
+          "agents",
+          "tools"
         ]
       },
-      "Reach_AccountsListed": {
-        "anyOf": [
-          {
-            "type": "string",
-            "const": "any"
-          },
-          {
-            "$ref": "#/$defs/AccountsListed"
-          },
-          {
-            "$ref": "#/$defs/Tags"
-          }
-        ]
-      },
-      "AccountsListed": {
-        "description": "Exactly the accounts listed, as a grant's `within` names them: the\nobject `{\"identities\":[…]}`, one member and no other, so that it\ndecodes as neither the word `\"any\"` nor a tags test. Each is an account by its identity, the issuer and the subject the civilization admits it by.\nIt reaches those and no other, whatever their tags, judged at every\nrequest; one that does not exist, or no longer does, is reached by\nnothing. An empty list reaches nothing. See\n[`Reach`](crate::shared::permission::Reach).",
+      "Accounts": {
+        "description": "Some accounts. Both lists are required, and may be empty.",
         "type": "object",
         "properties": {
           "identities": {
-            "description": "The accounts reached.",
+            "description": "These accounts.",
             "type": "array",
             "items": {
               "$ref": "#/$defs/Peer"
+            }
+          },
+          "tags": {
+            "description": "The accounts that carry any one of these tags.",
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           }
         },
         "additionalProperties": false,
         "required": [
-          "identities"
+          "identities",
+          "tags"
         ]
       },
       "Peer": {
@@ -131,72 +109,33 @@
           "subject"
         ]
       },
-      "Tags": {
-        "description": "Which of a kind a grant reaches, by their tags: those carrying\nevery one of `all_tags` and any one of `any_tags`. A member that\nis empty is absent, and passes everything; both empty is every one\nof the kind, which `\"any\"` says more plainly. Read as a TEST, as\nthe civilization reads a `within`: a thing passes when it passes every\nmember given. The two words are the ones every list filter of the\ncivilization's already has, so a grant here and a grant of the civilization's\nread tags the same way. No other member decodes: a `within` that\nnamed something beside its tags would otherwise read as no tags at\nall, which is everything, and a grant must never widen by being\nmisread. Naming records is the other form of a\n[`Reach`](super::Reach), and is never written with this one.",
+      "Agents": {
+        "description": "Some agents. Both lists are required, and may be empty.",
         "type": "object",
         "properties": {
-          "all_tags": {
-            "description": "Every one of these among the thing's tags. Absent when empty,\nand then any tags.",
+          "instances": {
+            "description": "These agents.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ExactAgent"
+            }
+          },
+          "tags": {
+            "description": "The agents that carry any one of these tags.",
             "type": "array",
             "items": {
               "type": "string"
-            }
-          },
-          "any_tags": {
-            "description": "Any one of these among the thing's tags; with `all_tags`, both\nhold. Absent when empty, and then any tags.",
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "additionalProperties": false
-      },
-      "AgentsWithin": {
-        "anyOf": [
-          {
-            "type": "string",
-            "const": "any"
-          },
-          {
-            "type": "string",
-            "const": "attached"
-          },
-          {
-            "type": "string",
-            "const": "self"
-          },
-          {
-            "type": "string",
-            "const": "never_active"
-          },
-          {
-            "$ref": "#/$defs/AgentsListed"
-          },
-          {
-            "$ref": "#/$defs/Tags"
-          }
-        ]
-      },
-      "AgentsListed": {
-        "description": "Exactly the agents listed, as a grant's `within` names them: the\nobject `{\"agents\":[…]}`, one member and no other, so that it\ndecodes as neither the word `\"any\"` nor a tags test. Each is a [`Key`]: the template and index that are one agent's on the civilization holding it.\nIt reaches those and no other, whatever their tags, judged at every\nrequest; one that does not exist, or no longer does, is reached by\nnothing. An empty list reaches nothing. See\n[`Reach`](crate::shared::permission::Reach).",
-        "type": "object",
-        "properties": {
-          "agents": {
-            "description": "The agents reached.",
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/Key"
             }
           }
         },
         "additionalProperties": false,
         "required": [
-          "agents"
+          "instances",
+          "tags"
         ]
       },
-      "Key": {
-        "description": "One agent a grant reaches, by what names it once and for all on the\ncivilization that holds it: the template it was made from and its number\namong every agent that civilization ever made from that template. The\npair is given to nothing else ever, so a listed agent that is\ndeleted is reached by nothing after. No name is carried: a name is\noptional and may be given again, and a grant must not come to reach\nanother agent by one being renamed. No other member decodes.",
+      "ExactAgent": {
+        "description": "One agent, by the template it was made from and its number among\nevery agent the civilization ever made from that template. The pair is\ngiven to nothing else ever, so one that is deleted is named by\nnothing after. No other member decodes.",
         "type": "object",
         "properties": {
           "template": {
@@ -204,7 +143,7 @@
             "type": "string"
           },
           "index": {
-            "description": "The agent's number among all agents the civilization ever made from\nthat template.",
+            "description": "The agent's number among all agents the civilization ever made\nfrom that template.",
             "type": "integer",
             "format": "uint64",
             "minimum": 0
@@ -216,90 +155,59 @@
           "index"
         ]
       },
-      "ToolsWithin": {
-        "anyOf": [
-          {
-            "type": "string",
-            "const": "any"
-          },
-          {
-            "type": "string",
-            "const": "attached"
-          },
-          {
-            "type": "string",
-            "const": "self"
-          },
-          {
-            "$ref": "#/$defs/ToolsListed"
-          },
-          {
-            "$ref": "#/$defs/Tags"
-          }
-        ]
-      },
-      "ToolsListed": {
-        "description": "Exactly the tools listed, as a grant's `within` names them: the\nobject `{\"tools\":[…]}`, one member and no other, so that it\ndecodes as neither the word `\"any\"` nor a tags test. Each is a\n[`Key`]: the tool's template and whose the tool is.\nIt reaches those and no other, whatever their tags, judged at every\nrequest; one that does not exist, or no longer does, is reached by\nnothing. An empty list reaches nothing. See\n[`Reach`](crate::shared::permission::Reach).",
+      "Tools": {
+        "description": "Some tools. Both lists are required, and may be empty.",
         "type": "object",
         "properties": {
-          "tools": {
-            "description": "The tools reached.",
+          "instances": {
+            "description": "These tools.",
             "type": "array",
             "items": {
-              "$ref": "#/$defs/ToolKey"
+              "$ref": "#/$defs/Tool"
+            }
+          },
+          "tags": {
+            "description": "The tools that carry any one of these tags.",
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           }
         },
         "additionalProperties": false,
         "required": [
-          "tools"
+          "instances",
+          "tags"
         ]
       },
-      "ToolKey": {
-        "description": "One tool a grant reaches, by what names it once and for\nall on the civilization that holds it: the tool template it is made\nfrom, and whose it is. One JSON object,\n`{\"template\":…,\"owner\":…}`. No other member decodes.",
+      "Tool": {
+        "description": "One tool.",
         "type": "object",
         "properties": {
           "template": {
-            "description": "The tool template, by id.",
+            "description": "Its tool template, by id.",
             "type": "string"
           },
           "owner": {
-            "description": "Whose the tool is: see [`Owner`].",
-            "$ref": "#/$defs/ToolKeyOwner"
+            "description": "The agent whose own it is. Absent for a shared tool, which is no\none agent's.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ExactAgent"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
         "required": [
-          "template",
-          "owner"
-        ]
-      },
-      "ToolKeyOwner": {
-        "description": "Whose a listed tool is: the one agent it is for, or\nnobody in particular. Externally tagged on the wire, snake case:\n`{\"agent\":{\"template\":…,\"index\":…}}`, or the string `\"template\"`. An\nagent is named by its template and index and never by its name,\nwhich may be given again.",
-        "oneOf": [
-          {
-            "description": "The one agent, once and for all: a tool's whose\ntemplate's image's `scope` is `instance`.",
-            "type": "object",
-            "properties": {
-              "agent": {
-                "$ref": "#/$defs/Key"
-              }
-            },
-            "required": [
-              "agent"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "description": "Nobody in particular: a tool's whose template's image's\n`scope` is `template`.",
-            "type": "string",
-            "const": "template"
-          }
+          "template"
         ]
       }
     }
   },
-  "memory": 134217728,
+  "memory": 100663296,
   "disk": 268435456,
   "mode": "lazy",
   "scope": "instance",
@@ -308,38 +216,82 @@
 ---
 # External Citizen gateway
 
-Where your own agent connects to its External Citizen. Every External Citizen agent has a gateway of its own, with a
-public URL and a key; you never give it to an agent yourself. Everything about setting it up is on
-the External Citizen agent's page. Its one argument, `requests`, is the External Citizen's own, passed on.
+Where your own agent connects to its External Citizen. Every External Citizen agent has a gateway of its
+own, with a public URL and a key. How to set both up, connect your agent and use it is on the
+[External Citizen](https://diverge.network/registry/diverge/external-citizen) agent's page: this one is
+about the gateway's template.
+
+## Setting it up
+
+```json
+{
+  "image": {"digest": "sha256:<the digest of this image>",
+            "references": [{"registry": "registry.diverge.network", "name": "diverge/external-citizen-gateway"}]},
+  "extra_memory": 0,
+  "extra_disk": 0,
+  "arguments": {
+    "requests": {
+      "accounts": {"identities": [{"issuer": "https://identity.diverge.network", "subject": "<you>"}], "tags": []},
+      "agents": {"instances": [], "tags": []},
+      "tools": {"instances": [], "tags": []}
+    }
+  },
+  "authorizer": "admin",
+  "expose": [{"door": "api", "provider": {"issuer": "https://identity.diverge.network", "subject": "<your provider>"}}]
+}
+```
+
+- **`requests`**: who is asked, once, to connect an agent of their own. Every list is required:
+  - `accounts`: `identities`, each an `issuer` and a `subject`; and `tags`, for every account that has one.
+  - `agents`: `instances`, each `{"template": "<id>", "index": <n>}`; and `tags`.
+  - `tools`: `instances`, each `{"template": "<id>"}`, with `"owner": {"template": "<id>", "index": <n>}` for
+    one that is an agent's own; and `tags`.
+
+  With every list empty nobody is asked, and you read the URL and the key yourself.
+- **`expose`**: required, as it is above. `provider` is a connected provider that offers `expose`; the URL
+  is there.
+
+List the template's id in the External Citizen's template, in `tools` and in its `gateway` argument. Do not
+give it to any other agent.
+
+## Security
+
+**Whoever has the URL and the key acts as the External Citizen agent.** The request for a connection
+holds both, so these get them:
+
+- **whoever `requests` names**: name only the person who will connect;
+- **this template's authorizer**, which is shown the request it judges;
+- **this tool's log**, which keeps the request. Let nobody read it whom you would not give the key.
+
+An account allowed to use this tool's API can read the key too. No agent, tool or public caller can.
 
 ## Using it
 
-You call two things, each with `tools api`, naming the gateway by its External Citizen agent:
+Your agent adds the URL as an MCP server, sending `Authorization: Bearer <key>`. An account allowed to use
+this tool's API reads them with a `GET`:
 
-```bash
-GATEWAY="$(diverge run agents get '{"agent":{"name":"<name>"}}' --jq '.found.dependencies[0]' | tr -d '"')"
-TOOL="{\"template\":\"$GATEWAY\",\"owner\":{\"agent\":{\"name\":\"<name>\"}}}"
-diverge run tools api "{\"tool\":$TOOL,\"method\":\"GET\",\"path\":\"/api/url\",\"headers\":[]}" </dev/null
-diverge run tools api "{\"tool\":$TOOL,\"method\":\"GET\",\"path\":\"/api/key\",\"headers\":[]}" </dev/null
-```
+- `/api/url` answers `{"url":"…"}`;
+- `/api/key` answers `{"key":"…"}`.
 
-- `/api/url` prints `{"url":"…"}`: the MCP server your agent adds.
-- `/api/key` prints `{"key":"…"}`: what your agent sends, as `Authorization: Bearer <key>`.
-
-Only a person's account allowed to use the gateway's API gets either: no agent, tool or public
-caller does. Anyone with the URL and the key acts as the External Citizen agent.
-
-**It also hands them out, once.** Until an agent has connected, it makes one request of whom
-`requests` reaches, holding the URL and the key to paste into an agent. **Whoever it reaches can act
-as the External Citizen agent.** The first connection with the key withdraws it for good.
-
-The agent's tools' notifications reach your agent on every MCP version it speaks: list changes on a
-`subscriptions/listen` stream or its session, and a call's progress on that call.
+Until an agent has connected, the gateway makes one request of whoever `requests` names, holding both. The
+first connection with the key withdraws it for good.
 
 ## What it is allowed to do
 
-It asks to use its own agent's tools as that agent, to read that agent's record, to read its own
-public URL, and to make requests of whom `requests` reaches. It reaches no other agent.
+| Request | Of what | Why |
+|---|---|---|
+| `agents/connect` | its own agent | to use the agent's tools for yours |
+| `agents/get` | its own agent | for its name |
+| `tools/get` | itself | for its public URL |
+| `requests/create` | whoever `requests` names | to ask for a connection |
+
+- **`"admin"`** allows all of them. The gateway makes no others, whatever the agent connected to it does.
+- **`"none"`** refuses all of them: your agent would have none of this agent's tools, and nobody would be
+  asked.
+- **An authorizer tool of your own** must allow `agents/connect`. Without `agents/get` the agent goes by its
+  template and index; without the other two nobody is asked.
+
+A refused request for a connection is not made again until the gateway next starts, and is in its log.
 
 ## What it keeps
 

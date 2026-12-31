@@ -5,7 +5,8 @@
 //!
 //! 1. **The passport's own tools are always there**: `whoami`, and the
 //!    sends, which are what the citizen says. While the passport is not
-//!    connected, each answers that it is not. A send answers only once the
+//!    connected, each answers that it is not, or with the refusal that
+//!    keeps it so. A send answers only once the
 //!    citizen's run has emitted it, and fails where it has not
 //!    ([`link::emit`]).
 //! 2. **The citizen's tools and resources are there while the passport is
@@ -119,10 +120,10 @@ fn parameters<P: serde::de::DeserializeOwned>(arguments: JsonObject) -> Result<P
 
 /// Rule 4: one request of the gateway, over the link open now.
 async fn over_link(path: &str, body: &Value) -> Result<Value, String> {
-    let connection = link::connected().ok_or(link::NOT_CONNECTED)?;
+    let Some(connection) = link::connected().await else { return Err(link::not_connected().await) };
     match link::guarded(connection.link, remote::ask(&connection.gateway, path, body)).await {
         Some(answer) => answer.map_err(|refused| refused.to_string()),
-        None => Err(link::LOST.to_string()),
+        None => Err(link::lost().await),
     }
 }
 

@@ -19,22 +19,21 @@
 //! for the program in its container.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use rmcp::RoleServer;
 use rmcp::model::ServerNotification;
 use rmcp::service::{Peer, SubscriptionSendError, SubscriptionSink};
 use rmcp::transport::streamable_http_server::session::SessionId;
-use tokio::sync::Mutex;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
 /// Every session, listen stream and call in flight of the passport's
 /// MCP server.
-pub static PEERS: LazyLock<Peers> = LazyLock::new(Peers::default);
+pub static PEERS: Peers = Peers { inner: Mutex::const_new(None) };
 
 /// The registry, each entry by an id minted when it entered.
-#[derive(Default)]
 pub struct Peers {
-    inner: Mutex<Registry>,
+    /// None until it is first used.
+    inner: Mutex<Option<Registry>>,
 }
 
 #[derive(Default)]
@@ -54,10 +53,15 @@ impl Registry {
 }
 
 impl Peers {
+    /// The registry, locked.
+    async fn registry(&self) -> MappedMutexGuard<'_, Registry> {
+        MutexGuard::map(self.inner.lock().await, |registry| registry.get_or_insert_with(Registry::default))
+    }
+
     /// A session's peer, once it has initialized, with the session's id:
     /// rules 1 and 3.
     pub async fn insert(&self, peer: Peer<RoleServer>, session: Option<SessionId>) {
-        let mut registry = self.inner.lock().await;
+        let mut registry = self.registry().await;
         registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
         let id = registry.mint();
         registry.peers.insert(id, (peer, session));
@@ -66,7 +70,7 @@ impl Peers {
     /// A listen stream's sink: its id, to let it go by when the stream
     /// ends. Rule 2.
     pub async fn listen(&self, sink: SubscriptionSink) -> u64 {
-        let mut registry = self.inner.lock().await;
+        let mut registry = self.registry().await;
         let id = registry.mint();
         registry.sinks.insert(id, sink);
         id
@@ -74,13 +78,13 @@ impl Peers {
 
     /// A listen stream ended: rule 2.
     pub async fn unlisten(&self, id: u64) {
-        self.inner.lock().await.sinks.remove(&id);
+        self.registry().await.sinks.remove(&id);
     }
 
     /// One notification, to everyone registered: rule 4.
     pub async fn broadcast(&self, notification: ServerNotification) {
         let (peers, sinks) = {
-            let mut registry = self.inner.lock().await;
+            let mut registry = self.registry().await;
             registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
             let peers: Vec<(u64, Peer<RoleServer>)> = registry.peers.iter().map(|(id, (peer, _))| (*id, peer.clone())).collect();
             let sinks: Vec<(u64, SubscriptionSink)> = registry.sinks.iter().map(|(id, sink)| (*id, sink.clone())).collect();
@@ -97,7 +101,7 @@ impl Peers {
         let (failed, gone) = futures_util::future::join(futures_util::future::join_all(to_peers), futures_util::future::join_all(to_sinks)).await;
         let (failed, gone): (Vec<u64>, Vec<u64>) = (failed.into_iter().flatten().collect(), gone.into_iter().flatten().collect());
         if !failed.is_empty() || !gone.is_empty() {
-            let mut registry = self.inner.lock().await;
+            let mut registry = self.registry().await;
             for id in failed {
                 registry.peers.remove(&id);
             }

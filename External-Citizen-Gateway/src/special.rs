@@ -8,16 +8,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use diverge_sdk::civilization::endpoints::agents;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::state::{INBOX, WATCH};
+use crate::state::{self, INBOX};
 use crate::store::Stored;
 use crate::watch::Item;
-use crate::{civilization, register};
+use crate::{own, register};
 
 /// The tools, by name.
 pub const SEND_TEXT: &str = "send_text";
@@ -117,24 +116,15 @@ pub fn opened(message: Stored) -> CallToolResult {
 }
 
 /// What was sent, told to the agent's run.
-fn sent(item: Item) -> Result<CallToolResult, String> {
-    WATCH.emit(item);
+async fn sent(item: Item) -> Result<CallToolResult, String> {
+    state::watch().await.emit(item);
     Ok(CallToolResult::success(vec![ContentBlock::text("sent")]))
 }
 
 /// Who the agent is, from the civilization.
 async fn whoami() -> Result<CallToolResult, String> {
     let registered = register::registered().ok_or("the gateway is not registered")?;
-    let handle = civilization::handle().await?;
-    let request = agents::get::client::request::Frame { agent: registered.agent.reference(), relay: None };
-    let agent = match agents::get::client::execute::execute(&handle, &request).await {
-        Ok(agents::get::server::response::Frame::Found(agent)) => agent,
-        Ok(other) => return Err(format!("the civilization answered {}", serde_json::to_string(&other).unwrap_or_default())),
-        Err(error) => {
-            civilization::forget().await;
-            return Err(error.to_string());
-        }
-    };
+    let agent = own::agent(registered).await.map_err(|fault| fault.to_string())?;
     let link = format!("diverge://agents/{}/{}/logs", agent.template, agent.index);
     Ok(CallToolResult::structured(json!({ "name": agent.name, "template": agent.template, "index": agent.index, "link": link })))
 }
@@ -146,22 +136,22 @@ pub async fn call(name: &str, arguments: JsonObject) -> CallToolResult {
         match name {
             SEND_TEXT => {
                 let Text { text } = parameters(arguments)?;
-                sent(Item::Text { text })
+                sent(Item::Text { text }).await
             }
             SEND_REASONING => {
                 let Text { text } = parameters(arguments)?;
-                sent(Item::Reasoning { text })
+                sent(Item::Reasoning { text }).await
             }
             SEND_REFUSAL => {
                 let Text { text } = parameters(arguments)?;
-                sent(Item::Refusal { text })
+                sent(Item::Refusal { text }).await
             }
             SEND_IMAGE | SEND_AUDIO => {
                 let Media { data, mime_type } = parameters(arguments)?;
                 if data.is_empty() || mime_type.is_empty() {
                     return Err("`data` and `mime_type` are both required, and neither is empty".to_string());
                 }
-                sent(if name == SEND_IMAGE { Item::Image { data, mime_type } } else { Item::Audio { data, mime_type } })
+                sent(if name == SEND_IMAGE { Item::Image { data, mime_type } } else { Item::Audio { data, mime_type } }).await
             }
             LIST_MESSAGES => {
                 let Nothing {} = parameters(arguments)?;

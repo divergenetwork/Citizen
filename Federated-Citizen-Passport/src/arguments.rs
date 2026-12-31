@@ -1,5 +1,6 @@
 //! The passport's arguments: the civilization its agent is a citizen of,
-//! the citizen there, and whether structured decisions are taken.
+//! the citizen there with its gateway, and whether structured decisions are
+//! taken.
 
 use diverge_sdk::civilization::endpoints::civilizations::CivilizationId;
 use schemars::JsonSchema;
@@ -13,12 +14,14 @@ use serde_json::{Value, json};
 #[schemars(example = example())]
 pub struct Arguments {
     /// The civilization the citizen is on: the id of this civilization's
-    /// record of it, as `diverge run civilizations list` shows it. Every
-    /// request to the citizen is relayed there.
+    /// record of it. Every request to the citizen is relayed there.
     pub civilization: CivilizationId,
     /// The Federated Citizen on that civilization, by its template and its
-    /// index there, as `diverge run agents get` shows them there.
+    /// index there.
     pub agent: Citizen,
+    /// The citizen's gateway: its tool template there, by id, as the
+    /// citizen's own `gateway` argument names it.
+    pub gateway: String,
     /// Whether a structured decision sent to the citizen is given to this
     /// agent to answer. With `false` it is refused. The citizen has the
     /// same switch, and a decision is answered only where both are
@@ -37,7 +40,7 @@ pub struct Citizen {
 }
 
 fn example() -> Value {
-    json!({ "civilization": "4fT9qZ", "agent": { "template": "<the citizen's template id>", "index": 0 }, "structured_decisions": true })
+    json!({ "civilization": "4fT9qZ", "agent": { "template": "<the citizen's template id>", "index": 0 }, "gateway": "<the citizen's gateway's template id>", "structured_decisions": true })
 }
 
 #[cfg(test)]
@@ -58,7 +61,11 @@ mod tests {
     #[test]
     fn every_member_is_required() {
         assert!(serde_json::from_value::<Arguments>(example()).is_ok());
-        assert!(serde_json::from_value::<Arguments>(json!({ "civilization": "4fT9qZ", "structured_decisions": true })).is_err());
-        assert!(serde_json::from_value::<Arguments>(json!({ "civilization": "not an id!", "agent": { "template": "t", "index": 0 }, "structured_decisions": true })).is_err());
+        for member in ["civilization", "agent", "gateway", "structured_decisions"] {
+            let mut without = example();
+            without.as_object_mut().expect("an object").remove(member);
+            assert!(serde_json::from_value::<Arguments>(without).is_err(), "{member}");
+        }
+        assert!(serde_json::from_value::<Arguments>(json!({ "civilization": "not an id!", "agent": { "template": "t", "index": 0 }, "gateway": "g", "structured_decisions": true })).is_err());
     }
 }

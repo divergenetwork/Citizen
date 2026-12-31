@@ -1,7 +1,8 @@
 //! Federated Citizen: an agent of another civilization, standing here as a
 //! citizen of this one.
 //!
-//! The agent declares its gateway ([`register`]), one of its own. Its
+//! The agent has a gateway of its own, which its template lists and its
+//! arguments name ([`register`]). Its
 //! passport, a tool of its home agent on the civilization it comes from,
 //! reaches the gateway by relay. The agent holds a watch on the gateway
 //! for its whole life ([`pump`]), and its runs are its home agent's
@@ -14,6 +15,7 @@
 //! arguments.
 
 mod arguments;
+mod civilization;
 mod convert;
 mod pump;
 mod register;
@@ -54,7 +56,9 @@ async fn serve() {
     let app = axum::Router::new()
         .route("/register", axum::routing::post(register::register))
         .route("/run", axum::routing::post(run::run))
-        .route("/enqueue", axum::routing::post(run::enqueue));
+        .route("/enqueue", axum::routing::post(run::enqueue))
+        // A message is of any size the civilization lets through.
+        .layer(axum::extract::DefaultBodyLimit::disable());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", diverge_sdk::container_proxy::inside::port())).await.expect("the port could not be bound");
     axum::serve(listener, app).await.expect("the server stopped unexpectedly");
 }

@@ -5,7 +5,7 @@
 //!
 //! 1. **One link is one session**, made, and made again after [`RETRY`],
 //!    for as long as the passport lives. A session is five things, and
-//!    ends when any of them does: the citizen's gateway found
+//!    ends when any of them does: the citizen's gateway
 //!    ([`remote::gateway`]); its deliveries and its notifications, two
 //!    streams opened on it; the agent's log, watched; and its queue of
 //!    steps. While a session lasts, the passport is connected
@@ -48,14 +48,18 @@
 //!    again: the citizen's tools are gone from them. The citizen's own
 //!    notifications go to the agent, a list changed listed again first.
 //! 8. **A request made over a link ends with it** ([`guarded`]).
+//! 9. **A refusal is respected.** Where an authorizer refuses what a session
+//!    needs, no other is made until the agent next uses a tool of the
+//!    passport's, which is answered with the refusal ([`not_connected`]).
+//!    A message to the agent refused is one not delivered, and nothing
+//!    more.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use diverge_sdk::civilization::endpoints::agents::message;
-use diverge_sdk::civilization::endpoints::logs;
+use diverge_sdk::civilization::endpoints::logs::{Entry, list as logs};
 use diverge_sdk::civilization::endpoints::tools::api::server::response::Frame;
 use diverge_sdk::civilization::reference;
 use diverge_sdk::container_proxy::inside::agent::run::request::Message;
@@ -64,11 +68,13 @@ use futures_util::StreamExt as _;
 use rmcp::model::{ContentBlock, Resource, ResourceListChangedNotification, ServerNotification, Tool, ToolListChangedNotification};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, mpsc, oneshot, watch};
 
+use crate::fault::{Fault, once_more};
 use crate::peers::PEERS;
 use crate::remote;
 use crate::runs::{self, Echo, Told};
+use crate::register::Registered;
 use crate::{civilization, register};
 
 /// How long after a session ends another is made (rule 1).
@@ -114,21 +120,49 @@ pub struct Connection {
 }
 
 /// The link, while the passport is connected (rule 1).
-static CONNECTED: LazyLock<watch::Sender<Option<Connection>>> = LazyLock::new(|| watch::Sender::new(None));
+async fn link() -> &'static watch::Sender<Option<Connection>> {
+    static CONNECTED: OnceCell<watch::Sender<Option<Connection>>> = OnceCell::const_new();
+    CONNECTED.get_or_init(|| async { watch::Sender::new(None) }).await
+}
+
+/// Rule 9: the refusal that keeps the passport from connecting, until the
+/// agent uses a tool of the passport's.
+static REFUSAL: Mutex<Option<String>> = Mutex::const_new(None);
+
+/// Rule 9: told as [`REFUSAL`] is taken.
+static USED: Notify = Notify::const_new();
 
 /// The citizen's tools and resources, as last listed (rule 7).
 pub static TOOLS: Mutex<Vec<Tool>> = Mutex::const_new(Vec::new());
 pub static RESOURCES: Mutex<Vec<Resource>> = Mutex::const_new(Vec::new());
 
 /// The link, where the passport is connected (rule 1).
-pub fn connected() -> Option<Connection> {
-    CONNECTED.borrow().clone()
+pub async fn connected() -> Option<Connection> {
+    link().await.borrow().clone()
+}
+
+/// What a tool used while the passport is not connected is answered. Rule
+/// 9: a refusal that keeps it so is taken, and another session is made.
+pub async fn not_connected() -> String {
+    match REFUSAL.lock().await.take() {
+        Some(why) => {
+            USED.notify_one();
+            why
+        }
+        None => NOT_CONNECTED.to_string(),
+    }
+}
+
+/// What a request whose link was lost is answered: the refusal that ended
+/// the link, or that it was lost.
+pub async fn lost() -> String {
+    REFUSAL.lock().await.clone().unwrap_or_else(|| LOST.to_string())
 }
 
 /// Rule 8: `work`, done over the link of the number; `None` where the
 /// link is lost first.
 pub async fn guarded<T>(link: u64, work: impl Future<Output = T>) -> Option<T> {
-    let mut changes = CONNECTED.subscribe();
+    let mut changes = self::link().await.subscribe();
     // The link first: a request over a link already lost is answered so,
     // whatever its work would have done.
     tokio::select! {
@@ -397,8 +431,16 @@ impl Session {
 /// Rule 1: the link, for as long as the passport lives.
 pub async fn run() {
     loop {
-        if let Err(why) = linked().await {
+        let ended = linked().await;
+        if let Err(why) = &ended {
             eprintln!("link: {why}");
+        }
+        // Rule 9.
+        if let Err(Fault::Refused(why)) = ended {
+            *REFUSAL.lock().await = Some(why);
+            disconnected().await;
+            USED.notified().await;
+            continue;
         }
         disconnected().await;
         tokio::time::sleep(RETRY).await;
@@ -413,7 +455,7 @@ async fn lists_changed() {
 
 /// Rule 7: disconnected.
 async fn disconnected() {
-    if CONNECTED.send_replace(None).is_some() {
+    if self::link().await.send_replace(None).is_some() {
         TOOLS.lock().await.clear();
         RESOURCES.lock().await.clear();
         lists_changed().await;
@@ -443,16 +485,33 @@ fn refused_as(refused: &remote::Refused, kind: &str) -> bool {
     matches!(refused, remote::Refused::Answered(_, reason) if reason.get("kind").and_then(Value::as_str) == Some(kind))
 }
 
+/// What ends the session where `step` was refused: rule 9 where an
+/// authorizer refused it.
+fn broken(step: &str, refused: remote::Refused) -> Fault {
+    match refused {
+        remote::Refused::Unauthorized(why) => Fault::Refused(why),
+        refused => Fault::Failed(format!("{step}: {refused}")),
+    }
+}
+
+/// What the agent is told where what it does was refused so.
+fn untaken(refused: &remote::Refused) -> String {
+    match refused {
+        remote::Refused::Unauthorized(why) => why.clone(),
+        _ => LOST.to_string(),
+    }
+}
+
 /// Rule 2: the session's queue, its steps taken one at a time, in order,
 /// each sent by `send`, until one is not taken or an emission's answer is
 /// not had; then why.
-async fn queue<S, F>(link: u64, send: S, mut steps: mpsc::UnboundedReceiver<Step>) -> String
+async fn queue<S, F>(link: u64, send: S, mut steps: mpsc::UnboundedReceiver<Step>) -> Fault
 where
     S: Fn(&'static str, Value) -> F + Clone + Send + 'static,
     F: Future<Output = Result<Value, remote::Refused>> + Send + 'static,
 {
     // The emission whose answer is waited for: `Err` where it was not had.
-    let mut emitting: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
+    let mut emitting: Option<tokio::task::JoinHandle<Result<(), Fault>>> = None;
     loop {
         let step = tokio::select! {
             waited = async { emitting.as_mut().expect("waited for only while there is one").await }, if emitting.is_some() => {
@@ -460,17 +519,17 @@ where
                 match waited {
                     Ok(Ok(())) => continue,
                     Ok(Err(why)) => return why,
-                    Err(error) => return error.to_string(),
+                    Err(error) => return Fault::Failed(error.to_string()),
                 }
             }
             step = steps.recv() => step,
         };
-        let Some(step) = step else { return "the session's queue ended".to_string() };
+        let Some(step) = step else { return Fault::Failed("the session's queue ended".to_string()) };
         match step {
             Step::Report(report) => {
                 let (path, body) = report.written(link);
                 if let Err(why) = send(path, body).await {
-                    return format!("a report was not taken: {why}");
+                    return broken("a report was not taken", why);
                 }
             }
             Step::Emit(item, answer) => {
@@ -484,7 +543,7 @@ where
                         }
                         Err(error) => {
                             let _ = answer.send(Err(LOST.to_string()));
-                            return error.to_string();
+                            return Fault::Failed(error.to_string());
                         }
                     }
                 }
@@ -501,13 +560,13 @@ where
                         continue;
                     }
                     Err(why) => {
-                        let _ = answer.send(Err(LOST.to_string()));
-                        return format!("an emission was not taken: {why}");
+                        let _ = answer.send(Err(untaken(&why)));
+                        return broken("an emission was not taken", why);
                     }
                 };
                 let Some(id) = id else {
                     let _ = answer.send(Err(LOST.to_string()));
-                    return "an emission was taken with no id".to_string();
+                    return Fault::Failed("an emission was taken with no id".to_string());
                 };
                 let send = send.clone();
                 emitting = Some(tokio::spawn(async move {
@@ -521,8 +580,8 @@ where
                             Ok(())
                         }
                         Err(why) => {
-                            let _ = answer.send(Err(LOST.to_string()));
-                            Err(format!("an emission's answer was not had: {why}"))
+                            let _ = answer.send(Err(untaken(&why)));
+                            Err(broken("an emission's answer was not had", why))
                         }
                     }
                 }));
@@ -531,36 +590,54 @@ where
     }
 }
 
+/// Why the agent's log is read.
+const READING: &str = "To know when this agent's runs begin and end, and when it takes up a message.";
+
+/// A read of the agent's log, of what `of` says beside whose it is.
+fn reading(registered: &Registered, of: Value) -> Result<logs::client::request::Frame, Fault> {
+    let mut request = json!({ "justification": READING, "of": { "type": "agent", "template": registered.agent.template, "index": registered.agent.index } });
+    if let (Some(request), Value::Object(of)) = (request.as_object_mut(), of) {
+        request.extend(of);
+    }
+    serde_json::from_value(request).map_err(|error| Fault::Failed(error.to_string()))
+}
+
+/// What a read of the log says beside entries: `None` where it is the word
+/// that the log is followed from here.
+fn unread(frame: logs::server::response::Frame) -> Result<Option<Entry>, Fault> {
+    use logs::server::response::Frame;
+    const DOING: &str = "read this agent's log";
+    match frame {
+        Frame::Item(entry) => Ok(Some(entry)),
+        Frame::Watch => Ok(None),
+        Frame::Unauthorized => Err(Fault::refused(DOING, None)),
+        Frame::UnauthorizedWithMessage(message) => Err(Fault::refused(DOING, Some(message))),
+        Frame::UnauthorizedWithError(error) => Err(Fault::undecided(DOING, &error)),
+        Frame::Error(error) => Err(Fault::failed(DOING, &error)),
+    }
+}
+
 /// Rules 3 and 6: the index of the agent's last log entry, of the kinds
 /// `include` names, or of every kind; `None` where there is none.
-async fn latest(include: Option<Value>) -> Result<Option<u64>, String> {
-    let registered = register::registered().ok_or("the passport is not registered")?;
-    let mut request = json!({ "of": { "type": "agent", "template": registered.agent.template, "index": registered.agent.index }, "last": 1 });
+async fn latest(include: Option<Value>) -> Result<Option<u64>, Fault> {
+    let registered = register::registered().ok_or_else(|| Fault::Failed("the passport is not registered".to_string()))?;
+    let mut of = json!({ "last": 1 });
     if let Some(include) = include {
-        request["include"] = include;
+        of["include"] = include;
     }
-    let request: logs::client::request::Frame = serde_json::from_value(request).map_err(|error| error.to_string())?;
-    let handle = civilization::handle().await?;
-    let (mut entries, _cancel) = match logs::client::execute::execute(&handle, &request).await {
-        Ok(opened) => opened,
-        Err(error) => {
-            civilization::forget().await;
-            return Err(format!("the agent's log was not read: {error}"));
-        }
-    };
-    let mut last = None;
-    while let Some(frame) = entries.next().await {
-        match frame.map_err(|error| format!("the agent's log failed: {error}"))? {
-            logs::server::response::Frame::Item(entry) => {
+    let request = &reading(registered, of)?;
+    once_more(|| async move {
+        let (mut entries, _cancel) = civilization::open(|handle| async move { logs::client::execute::execute(&handle, request).await }).await?;
+        let mut last = None;
+        while let Some(frame) = entries.next().await {
+            if let Some(entry) = unread(frame.map_err(|error| format!("the agent's log failed: {error}"))?)? {
                 let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
                 last = runs::item(&entry).and_then(index).or(last);
             }
-            logs::server::response::Frame::Watch => {}
-            logs::server::response::Frame::Forbidden => return Err("the passport may not read its agent's log".to_string()),
-            logs::server::response::Frame::Error(error) => return Err(error.0.to_string()),
         }
-    }
-    Ok(last)
+        Ok(last)
+    })
+    .await
 }
 
 /// An entry's index.
@@ -574,12 +651,12 @@ fn boundaries() -> Value {
 }
 
 /// Rule 1: one session, until it ends.
-async fn linked() -> Result<(), String> {
-    let registered = register::registered().ok_or("the passport is not registered")?;
-    let gateway = remote::gateway().await?;
+async fn linked() -> Result<(), Fault> {
+    let registered = register::registered().ok_or_else(|| Fault::Failed("the passport is not registered".to_string()))?;
+    let gateway = remote::gateway(registered);
     let opened = |path: &'static str| {
         let gateway = gateway.clone();
-        async move { remote::post(&gateway, path, &json!({})).await.map_err(|refused| refused.to_string()) }
+        async move { remote::post(&gateway, path, &json!({})).await }
     };
     let mut deliveries = opened("/api/passport/messages").await?;
     let mut notifications = opened("/api/passport/notifications").await?;
@@ -587,29 +664,17 @@ async fn linked() -> Result<(), String> {
     // Rule 2: the link's number, first.
     let mut first: Vec<String> = Vec::new();
     while first.is_empty() {
-        let Some(Ok(Frame::Body(bytes))) = deliveries.next().await else { return Err("the citizen's deliveries ended before they began".to_string()) };
+        let Some(Ok(Frame::Body(bytes))) = deliveries.next().await else { return Err(Fault::Failed("the citizen's deliveries ended before they began".to_string())) };
         delivered.extend_from_slice(&bytes);
         first = remote::events(&mut delivered);
     }
     let Ok(Delivery::Hello { link }) = serde_json::from_str::<Delivery>(&first.remove(0)) else {
-        return Err("the citizen's gateway did not say the link's number first".to_string());
+        return Err(Fault::Failed("the citizen's gateway did not say the link's number first".to_string()));
     };
     // Rule 3: the agent's log, from the last time a run began or ended.
     let from = latest(Some(boundaries())).await?.unwrap_or(0);
-    let handle = civilization::handle().await?;
-    let request: logs::client::request::Frame = serde_json::from_value(json!({
-        "of": { "type": "agent", "template": registered.agent.template, "index": registered.agent.index },
-        "logs_index_from": from,
-        "watch": true,
-    }))
-    .map_err(|error| error.to_string())?;
-    let (mut entries, _cancel) = match logs::client::execute::execute(&handle, &request).await {
-        Ok(opened) => opened,
-        Err(error) => {
-            civilization::forget().await;
-            return Err(format!("the agent's log was not watched: {error}"));
-        }
-    };
+    let request = &reading(registered, json!({ "logs_index_from": from, "watch": true }))?;
+    let (mut entries, _cancel) = civilization::open(|handle| async move { logs::client::execute::execute(&handle, request).await }).await?;
     // Connected (rule 1).
     let (steps, queued) = mpsc::unbounded_channel();
     let to = gateway.clone();
@@ -623,7 +688,7 @@ async fn linked() -> Result<(), String> {
     tokio::spawn(deliverer(link, sendable));
     let session = Session { steps: steps.clone(), deliveries: to_send };
     book().await.session = Some((link, steps.clone()));
-    CONNECTED.send_replace(Some(Connection { link, gateway: gateway.clone(), steps, read }));
+    self::link().await.send_replace(Some(Connection { link, gateway: gateway.clone(), steps, read }));
     tokio::join!(refresh_tools(&gateway), refresh_resources(&gateway));
     lists_changed().await;
     for data in first {
@@ -635,25 +700,25 @@ async fn linked() -> Result<(), String> {
     let mut early: Vec<(Option<u64>, Vec<Told>)> = Vec::new();
     loop {
         tokio::select! {
-            stopped = &mut stopped => return Err(stopped.unwrap_or_else(|error| error.to_string())),
+            stopped = &mut stopped => return Err(stopped.unwrap_or_else(|error| Fault::Failed(error.to_string()))),
             frame = deliveries.next() => {
-                let Some(Ok(Frame::Body(bytes))) = frame else { return Err("the citizen's deliveries ended".to_string()) };
+                let Some(Ok(Frame::Body(bytes))) = frame else { return Err(Fault::Failed("the citizen's deliveries ended".to_string())) };
                 delivered.extend_from_slice(&bytes);
                 for data in remote::events(&mut delivered) {
                     handed(&session, &data);
                 }
             }
             frame = notifications.next() => {
-                let Some(Ok(Frame::Body(bytes))) = frame else { return Err("the citizen's notifications ended".to_string()) };
+                let Some(Ok(Frame::Body(bytes))) = frame else { return Err(Fault::Failed("the citizen's notifications ended".to_string())) };
                 noticed.extend_from_slice(&bytes);
                 for data in remote::events(&mut noticed) {
                     notified(&gateway, &data).await;
                 }
             }
             frame = entries.next() => {
-                let frame = frame.ok_or("the agent's log ended")?.map_err(|error| format!("the agent's log failed: {error}"))?;
-                match frame {
-                    logs::server::response::Frame::Item(entry) => {
+                let frame = frame.ok_or_else(|| "the agent's log ended".to_string())?.map_err(|error| format!("the agent's log failed: {error}"))?;
+                match unread(frame)? {
+                    Some(entry) => {
                         let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
                         let Some(entry) = runs::item(&entry) else { continue };
                         let live = reading.borrow().live;
@@ -680,7 +745,7 @@ async fn linked() -> Result<(), String> {
                         }
                     }
                     // Rule 3: where the agent's runs stand, then followed.
-                    logs::server::response::Frame::Watch => {
+                    None => {
                         let mut book = book().await;
                         session.report(Report::Run(state.running));
                         book.current = state.current();
@@ -690,8 +755,6 @@ async fn linked() -> Result<(), String> {
                         drop(book);
                         reading.send_modify(|read| read.live = true);
                     }
-                    logs::server::response::Frame::Forbidden => return Err("the passport may not read its agent's log".to_string()),
-                    logs::server::response::Frame::Error(error) => return Err(error.0.to_string()),
                 }
             }
         }
@@ -702,9 +765,9 @@ async fn linked() -> Result<(), String> {
 /// been read as far as it stood when it was done, one step of the queue,
 /// answered once the citizen's run has emitted it, or has not.
 pub async fn emit(item: Value) -> Result<(), String> {
-    let connection = connected().ok_or(NOT_CONNECTED)?;
+    let Some(connection) = connected().await else { return Err(not_connected().await) };
     let work = async {
-        let latest = latest(None).await?;
+        let latest = latest(None).await.map_err(|fault| fault.to_string())?;
         let mut read = connection.read.clone();
         read.wait_for(|read| read.reached(latest)).await.map_err(|_| LOST.to_string())?;
         // A landing read before its acceptance's answer is told once that
@@ -716,7 +779,10 @@ pub async fn emit(item: Value) -> Result<(), String> {
         connection.steps.send(Step::Emit(item, answer)).map_err(|_| LOST.to_string())?;
         answered.await.map_err(|_| LOST.to_string())?
     };
-    guarded(connection.link, work).await.unwrap_or_else(|| Err(LOST.to_string()))
+    match guarded(connection.link, work).await {
+        Some(done) => done,
+        None => Err(lost().await),
+    }
 }
 
 /// The id of a call the agent makes on one of the citizen's tools, as its
@@ -791,22 +857,33 @@ async fn deliver(session: u64, delivery: Delivery) {
     };
     let _one = SENDING.lock().await;
     book().await.sending(Sent { session, id, kind });
-    let accepted = matches!(sent(message).await, Some(message::server::response::Frame::Delivered));
-    book().await.answered(accepted);
+    let sent = sent(message).await;
+    if let Err(why) = &sent {
+        eprintln!("link: a delivery was not given to the agent: {why}");
+    }
+    book().await.answered(sent.is_ok());
 }
 
-/// Rule 4: one message to the agent, unwatched: its one answer, or `None`
-/// where it was not sent.
-async fn sent(message: message::client::request::Message) -> Option<message::server::response::Frame> {
-    let handle = civilization::handle().await.ok()?;
-    let request = message::client::request::Frame { agent: agent().ok()?, message, watch: None, relay: None };
-    match message::client::execute::execute(&handle, &request).await {
-        Ok(frame) => Some(frame),
-        Err(_) => {
-            civilization::forget().await;
-            None
+/// Why the agent is messaged.
+const GIVING: &str = "To give this agent what its citizen was sent.";
+
+/// Rule 4: one message to the agent, unwatched: whether its program has it.
+async fn sent(message: message::client::request::Message) -> Result<(), Fault> {
+    use message::server::response::Frame;
+    const DOING: &str = "message this agent";
+    let agent = agent()?;
+    let request = &message::client::request::Frame { justification: Some(GIVING.to_string()), agent, message, watch: None, relay: None };
+    once_more(|| async move {
+        match civilization::ask(|handle| async move { message::client::execute::execute(&handle, request).await }).await? {
+            Frame::Delivered => Ok(()),
+            Frame::Unauthorized => Err(Fault::refused(DOING, None)),
+            Frame::UnauthorizedWithMessage(message) => Err(Fault::refused(DOING, Some(message))),
+            Frame::UnauthorizedWithError(error) => Err(Fault::undecided(DOING, &error)),
+            Frame::Error(error) => Err(Fault::failed(DOING, &error)),
+            other => Err(Fault::Failed(format!("the civilization answered {}", serde_json::to_string(&other).unwrap_or_default()))),
         }
-    }
+    })
+    .await
 }
 
 /// Rule 5: the agent's answers, as a run's response says them: each
@@ -1055,7 +1132,7 @@ mod tests {
         steps.send(Step::Report(Report::Decided { key: "k".into(), decisions: None })).unwrap();
         steps.send(Step::Report(Report::Run(false))).unwrap();
         let why = queue(1, gateway(release, sent.clone()), queued).await;
-        assert!(why.starts_with("a report was not taken"), "{why}");
+        assert!(why.to_string().starts_with("a report was not taken"), "{why}");
         assert_eq!(sent.lock().await.len(), 1, "nothing after it is sent");
     }
 
@@ -1064,10 +1141,10 @@ mod tests {
         let gateway = reference::Tool { template: "g".into(), owner: reference::Owner::Template };
         let (steps, _queued) = mpsc::unbounded_channel();
         let (_reading, read) = watch::channel(Read::default());
-        CONNECTED.send_replace(Some(Connection { link: 7, gateway, steps, read }));
+        self::link().await.send_replace(Some(Connection { link: 7, gateway, steps, read }));
         let waiting = tokio::spawn(guarded(7, std::future::pending::<()>()));
         tokio::task::yield_now().await;
-        CONNECTED.send_replace(None);
+        self::link().await.send_replace(None);
         assert_eq!(waiting.await.unwrap(), None, "the link lost answers at once");
         assert_eq!(guarded(7, async { 1 }).await, None, "a link already gone");
     }

@@ -5,7 +5,7 @@ name = "external-citizen"
 publish = false
 # The image's version: what a release tags it with. The two images are
 # released apart, so each has its own.
-version = "1.0.6"
+version = "1.0.7"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -32,9 +32,4 @@ rmcp = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# The id of the gateway template the agent declares, as the civilization
-# names it: the SHA-256 of the template's canonical bytes, in
-# hexadecimal. The same versions the civilization hashes with.
-sha2 = { version = "=0.11.1" }
-hex = { version = "0.4.3" }
 tokio = { workspace = true }

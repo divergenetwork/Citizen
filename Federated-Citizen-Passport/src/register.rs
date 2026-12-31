@@ -1,5 +1,4 @@
-//! `POST /register`: who the passport is, once, and what it asks of the
-//! civilization.
+//! `POST /register`: who the passport is, once.
 //!
 //! The rules:
 //!
@@ -8,22 +7,18 @@
 //!    registration that says it is owned by anything but an agent is
 //!    `400`.
 //! 3. A second registration, whatever it carries, is `409`.
-//! 4. Otherwise `200`, declaring no dependency, and [`permissions`].
+//! 4. Otherwise `204`.
 //! 5. The link to the citizen and the watch on the agent's runs are
 //!    begun then, beside the answer, and not waited for: the civilization
 //!    reads nothing the passport sends it until this answer is out.
 
-use std::sync::OnceLock;
-
 use axum::Json;
 use axum::http::StatusCode;
-use diverge_sdk::civilization::endpoints::civilizations::CivilizationId;
 use diverge_sdk::civilization::{key, reference};
 use diverge_sdk::container_proxy::inside::register;
-use diverge_sdk::container_proxy::inside::register::response::Response;
 use diverge_sdk::shared::containers::request::Which;
-use diverge_sdk::shared::permission::{Grant, Reach, agents, civilizations};
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 
 use crate::arguments::Arguments;
 
@@ -56,22 +51,11 @@ pub struct Registered {
 }
 
 /// The one registration.
-static REGISTERED: OnceLock<Registered> = OnceLock::new();
+static REGISTERED: OnceCell<Registered> = OnceCell::const_new();
 
 /// The registration; `None` before it.
 pub fn registered() -> Option<&'static Registered> {
     REGISTERED.get()
-}
-
-/// What the passport asks of the civilization: `relay` to the citizen's
-/// civilization, which every request of the citizen is; and, over the agent
-/// that has it, `message`, to deliver to it, and `logs`, to know when its
-/// runs begin and end.
-pub fn permissions(civilization: CivilizationId) -> Vec<Grant> {
-    vec![
-        Grant::Civilizations(civilizations::Permission::Over { actions: vec![civilizations::Over::Relay], within: Reach::Listed(civilizations::Listed { ids: vec![civilization] }) }),
-        Grant::Agents(agents::Permission::Over { actions: vec![agents::Over::Message, agents::Over::Logs], within: agents::Within::Attached }),
-    ]
 }
 
 /// A refusal, with its kind and why.
@@ -88,14 +72,13 @@ pub fn owner(which: &Which) -> Option<Agent> {
 }
 
 /// `POST /register`: rules 1 to 5.
-pub async fn register(Json(request): Json<register::request::Request>) -> Result<(StatusCode, Json<Response>), (StatusCode, Json<Value>)> {
+pub async fn register(Json(request): Json<register::request::Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     // Rule 1.
     let arguments = serde_json::from_value::<Arguments>(request.arguments).map_err(|error| refused(StatusCode::BAD_REQUEST, "arguments", &error.to_string()))?;
     // Rule 2.
     let Some(agent) = owner(&request.which) else {
         return Err(refused(StatusCode::BAD_REQUEST, "owner", "the passport is one agent's, and this registration says otherwise"));
     };
-    let permissions = permissions(arguments.civilization);
     // Rule 3.
     if REGISTERED.set(Registered { agent, template: request.template, arguments }).is_err() {
         return Err(refused(StatusCode::CONFLICT, "registered", "the passport is registered, and it never changes"));
@@ -103,21 +86,12 @@ pub async fn register(Json(request): Json<register::request::Request>) -> Result
     // Rule 5.
     tokio::spawn(crate::link::run());
     // Rule 4.
-    Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn permissions_are_these_and_no_more() {
-        let civilization: CivilizationId = serde_json::from_value(json!("4fT9qZ")).unwrap();
-        assert_eq!(
-            serde_json::to_value(permissions(civilization)).unwrap(),
-            json!([{ "civilizations": { "actions": ["relay"], "within": { "ids": ["4fT9qZ"] } } }, { "agents": { "actions": ["message", "logs"], "within": "attached" } }])
-        );
-    }
 
     #[test]
     fn only_an_agent_owns_it() {

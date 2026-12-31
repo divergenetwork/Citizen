@@ -1,15 +1,20 @@
-//! The agent's arguments: whether it takes structured decisions.
+//! The agent's arguments: its gateway, and whether it takes structured
+//! decisions.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Whether this Federated Citizen takes structured decisions. Required,
-/// and any other member is refused.
+/// Which tool is this Federated Citizen's gateway, and whether it takes
+/// structured decisions. Both are required, and any other member is refused.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(example = example())]
 pub struct Arguments {
+    /// The Federated Citizen gateway's tool template, by id. The agent's
+    /// template lists the same id in its `tools`, so that each agent has a
+    /// gateway of its own.
+    pub gateway: String,
     /// Whether a structured decision sent to this citizen is carried to
     /// its home agent to answer. With `false` it is refused here. Its
     /// passport has the same switch, and a decision is answered only
@@ -18,7 +23,7 @@ pub struct Arguments {
 }
 
 fn example() -> Value {
-    json!({ "structured_decisions": true })
+    json!({ "gateway": "<the gateway's tool template id>", "structured_decisions": true })
 }
 
 #[cfg(test)]
@@ -37,9 +42,10 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_required() {
-        assert!(serde_json::from_value::<Arguments>(json!({})).is_err());
-        assert!(serde_json::from_value::<Arguments>(json!({ "structured_decisions": false, "x": 1 })).is_err());
+    fn both_are_required_and_nothing_else_is_taken() {
+        for wrong in [json!({}), json!({ "structured_decisions": false }), json!({ "gateway": "66cc" }), json!({ "gateway": "66cc", "structured_decisions": false, "x": 1 })] {
+            assert!(serde_json::from_value::<Arguments>(wrong.clone()).is_err(), "{wrong}");
+        }
         assert!(serde_json::from_value::<Arguments>(example()).expect("the example").structured_decisions);
     }
 }

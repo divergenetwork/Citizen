@@ -15,7 +15,7 @@ Nothing is built or signed on your own machine. You need write access to this re
 | [`registry.diverge.network/diverge/federated-citizen-passport`](https://diverge.network/registry/diverge/federated-citizen-passport) | `Federated-Citizen-Passport/Cargo.toml` | **release federated-citizen-passport** (`.github/workflows/release-federated-citizen-passport.yml`) |
 | [`registry.diverge.network/diverge/federated-citizen-consulate`](https://diverge.network/registry/diverge/federated-citizen-consulate) | `Federated-Citizen-Consulate/Cargo.toml` | **release federated-citizen-consulate** (`.github/workflows/release-federated-citizen-consulate.yml`) |
 
-Some images name another by its digest, so they are released in order: see [Pinned digests](#pinned-digests).
+The consulate names three of the others by their digests, so it is released after them: see [Pinned digests](#pinned-digests).
 
 ## An image's first release
 
@@ -25,12 +25,8 @@ The External Citizen's images were released up to 1.0.5 under their old names, `
 
 ## Releasing everything
 
-In this order, writing each pinned digest between the two releases of its pair:
-
-1. `external-citizen-gateway`, then `external-citizen`.
-2. `federated-citizen-gateway`, then `federated-citizen`.
-3. `federated-citizen-passport`, which names no image, at any point before the consulate.
-4. `federated-citizen-consulate`, last.
+1. `external-citizen-gateway`, `external-citizen`, `federated-citizen-gateway`, `federated-citizen` and `federated-citizen-passport`, in any order.
+2. `federated-citizen-consulate`, last, once the digests of the last three are written in it.
 
 ## A version
 
@@ -38,7 +34,7 @@ In this order, writing each pinned digest between the two releases of its pair:
 2. **For a new release of Diverge**, set `diverge-sdk` in `Cargo.toml` to that release. It is the version of Diverge the image is stated as built for, and must name one exact version.
 3. **Bring `Cargo.lock` along**: `cargo update -p diverge-sdk` where the SDK changed, or `cargo check` where only a version did. The build is `--locked`, and fails on a `Cargo.lock` that is behind.
 4. **Commit `Cargo.toml` and `Cargo.lock` together, and push** to `main`.
-5. **Release each image, in the order [Pinned digests](#pinned-digests) gives**, writing each pinned digest between the two releases.
+5. **Release each image**, the consulate last: see [Pinned digests](#pinned-digests).
 
 ## Running a release
 
@@ -64,38 +60,14 @@ The `digest` is the image, every platform of it: what a Diverge template names, 
 
 ## Pinned digests
 
-An image that names another by its digest is released after it, from a commit that holds the new digest. For each pair:
+The consulate makes citizens, their gateways and their passports by their images' digests, so it is released from a commit that holds them:
 
-1. Release the first image, and wait for its run to finish.
-2. Read its digest, as above, by the version just released.
-3. Write that digest where the second names it, and the first's version in the comment beside it. Commit and push.
-4. Release the second image, from that commit.
+1. Release `federated-citizen`, `federated-citizen-gateway` and `federated-citizen-passport`, and wait for their runs to finish.
+2. Read the digest of each, as above, by the version just released.
+3. Write each in `Federated-Citizen-Consulate/src/diverge.rs`, and its version in the comment beside it: `CITIZEN_DIGEST`, `CITIZEN_GATEWAY_DIGEST` and `PASSPORT_DIGEST`. Commit and push.
+4. Release `federated-citizen-consulate`, from that commit.
 
-A first image that is not released again keeps its digest, and nothing is written for it.
-
-### `external-citizen-gateway`, then `external-citizen`
-
-The agent `external-citizen` declares its gateway by the gateway's digest.
-
-Its digest is written in:
-
-- `GATEWAY_DIGEST`, in `External-Citizen/src/register.rs`
-
-### `federated-citizen-gateway`, then `federated-citizen`
-
-The agent `federated-citizen` declares its gateway by the gateway's digest.
-
-Its digest is written in:
-
-- `GATEWAY_DIGEST`, in `Federated-Citizen/src/register.rs`
-
-### `federated-citizen` and `federated-citizen-passport`, then `federated-citizen-consulate`
-
-The consulate makes citizens and passports by their images' digests.
-
-Their digests are written in:
-
-- `CITIZEN_DIGEST` and `PASSPORT_DIGEST`, in `Federated-Citizen-Consulate/src/diverge.rs`
+An image that is not released again keeps its digest, and nothing is written for it. The three are built for one another: never pin an old one beside a new one.
 
 ## When a release fails
 

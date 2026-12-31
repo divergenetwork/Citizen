@@ -19,12 +19,11 @@
 //!    was enqueued can be told from one sent after.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 /// How long the outside agent is quiet before its run ends (rule 3).
@@ -87,15 +86,17 @@ struct Inner {
     idled: bool,
 }
 
-/// The watch.
+/// The watch. What it holds is in a Tokio watch channel for the sake of its
+/// lock alone: it is held for a moment and never waited in, so that a
+/// request let go of can say so as it is dropped. Nothing subscribes.
 #[derive(Debug)]
 pub struct Watch {
-    inner: Mutex<Inner>,
+    inner: watch::Sender<Inner>,
 }
 
 impl Default for Watch {
     fn default() -> Self {
-        Watch { inner: Mutex::new(Inner { open: None, number: 0, held: VecDeque::new(), busy: 0, last: Instant::now(), epoch: 0, idled: true }) }
+        Watch { inner: watch::Sender::new(Inner { open: None, number: 0, held: VecDeque::new(), busy: 0, last: Instant::now(), epoch: 0, idled: true }) }
     }
 }
 
@@ -104,10 +105,10 @@ pub struct Busy<'a>(&'a Watch);
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.0.inner.lock() {
+        self.0.with(|inner| {
             inner.busy = inner.busy.saturating_sub(1);
-            happened(&mut inner);
-        }
+            happened(inner);
+        });
     }
 }
 
@@ -128,70 +129,78 @@ fn hold(inner: &mut Inner, item: Item) {
 }
 
 impl Watch {
+    /// `work`, done on what the watch holds.
+    fn with<T>(&self, work: impl FnOnce(&mut Inner) -> T) -> T {
+        let mut done = None;
+        self.inner.send_if_modified(|inner| {
+            done = Some(work(inner));
+            false
+        });
+        done.expect("the work was done")
+    }
+
     /// A request of the outside agent begins.
     pub fn busy(&self) -> Busy<'_> {
-        if let Ok(mut inner) = self.inner.lock() {
+        self.with(|inner| {
             inner.busy += 1;
-            happened(&mut inner);
-        }
+            happened(inner);
+        });
         Busy(self)
     }
 
     /// Something happened that is no item: a message enqueued. Its
     /// number.
     pub fn touch(&self) -> u64 {
-        self.inner.lock().map(|mut inner| happened(&mut inner)).unwrap_or(0)
+        self.with(happened)
     }
 
     /// An item, to the open watch, or held (rule 2).
     pub fn emit(&self, item: Item) {
-        let Ok(mut inner) = self.inner.lock() else { return };
-        happened(&mut inner);
-        if let Some((_, sender)) = inner.open.as_ref() {
+        self.with(|inner| {
+            happened(inner);
+            let Some((_, sender)) = inner.open.as_ref() else { return hold(inner, item) };
             if let Err(mpsc::error::TrySendError::Full(item) | mpsc::error::TrySendError::Closed(item)) = sender.try_send(item) {
                 inner.open = None;
-                hold(&mut inner, item);
+                hold(inner, item);
             }
-        } else {
-            hold(&mut inner, item);
-        }
+        });
     }
 
     /// A watch begins (rule 1): its number, and its items, the held
     /// ones first (rule 2).
     pub fn begin(&self) -> (u64, mpsc::Receiver<Item>) {
         let (sender, receiver) = mpsc::channel(HELD * 2);
-        let Ok(mut inner) = self.inner.lock() else { return (0, receiver) };
-        inner.number += 1;
-        let number = inner.number;
-        while let Some(item) = inner.held.pop_front() {
-            let _ = sender.try_send(item);
-        }
-        inner.open = Some((number, sender));
+        let number = self.with(|inner| {
+            inner.number += 1;
+            while let Some(item) = inner.held.pop_front() {
+                let _ = sender.try_send(item);
+            }
+            inner.open = Some((inner.number, sender));
+            inner.number
+        });
         (number, receiver)
     }
 
     /// The watch of the number has ended.
     pub fn end(&self, number: u64) {
-        if let Ok(mut inner) = self.inner.lock()
-            && inner.open.as_ref().is_some_and(|(open, _)| *open == number)
-        {
-            inner.open = None;
-        }
+        self.with(|inner| {
+            if inner.open.as_ref().is_some_and(|(open, _)| *open == number) {
+                inner.open = None;
+            }
+        });
     }
 
     /// Rule 3, looked at by the watch of the number: its `idle`, if it
     /// is time.
     pub fn idle(&self, number: u64) -> Option<Item> {
-        let mut inner = self.inner.lock().ok()?;
-        if !inner.open.as_ref().is_some_and(|(open, _)| *open == number) {
-            return None;
-        }
-        if inner.busy == 0 && !inner.idled && inner.last.elapsed() >= IDLE {
-            inner.idled = true;
-            return Some(Item::Idle { epoch: inner.epoch });
-        }
-        None
+        self.with(|inner| {
+            let open = inner.open.as_ref().is_some_and(|(open, _)| *open == number);
+            if open && inner.busy == 0 && !inner.idled && inner.last.elapsed() >= IDLE {
+                inner.idled = true;
+                return Some(Item::Idle { epoch: inner.epoch });
+            }
+            None
+        })
     }
 }
 
