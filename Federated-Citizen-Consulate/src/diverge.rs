@@ -22,16 +22,16 @@ use crate::{civilization, register};
 const REGISTRY: &str = "registry.diverge.network";
 
 /// The `federated-citizen` image a citizen is made of: the digest of its
-/// release, set before the consulate is released. Version 1.0.0.
-const CITIZEN_DIGEST: &str = "sha256:b5fcba28a49a9119629bd1e17909d51c7c612a238844c170f7fbc413d1fdacb2";
+/// release, set before the consulate is released. Version 1.0.1.
+const CITIZEN_DIGEST: &str = "sha256:f1a191f83c8bbabf8c3c467a21a0afb646b4f886181342187f6f31344e69ebe0";
 
 /// The `federated-citizen-gateway` image a citizen's gateway is made of, as
-/// [`CITIZEN_DIGEST`]. Version 1.0.0.
-const CITIZEN_GATEWAY_DIGEST: &str = "sha256:ac97b7b30fd5ddf534b2c4d90c0d5cec9b0ea41af26631d0c34ab5ee417d3cb8";
+/// [`CITIZEN_DIGEST`]. Version 1.0.1.
+const CITIZEN_GATEWAY_DIGEST: &str = "sha256:a41f0f5020fef7a2f88725e6ba088ea90a431653e8bfb219ad5b8776e3ff42af";
 
 /// The `federated-citizen-passport` image a passport is made of, as
-/// [`CITIZEN_DIGEST`]. Version 1.0.0.
-const PASSPORT_DIGEST: &str = "sha256:4a18e3010335e59698a66d8ec1a4a96e2fbe8cebe3c6c6a3f82d3a37d19afee8";
+/// [`CITIZEN_DIGEST`]. Version 1.0.1.
+const PASSPORT_DIGEST: &str = "sha256:4194f099ead7e8cf52b15ee6b7b5c140ecf22b33dee7ed8d889e0fe0a6560faf";
 
 /// The civilization, through the proxy beside the program.
 pub struct Diverge;
