@@ -131,7 +131,8 @@ The template:
 
 Attach it to your agent.
 
-The passport connects to the citizen at once, and keeps trying for as long as your agent has it.
+The passport connects to the citizen at once, and keeps trying for as long as your agent has it, unless it
+is refused.
 
 **Give a citizen's passport to one agent at a time.** Two passports connected to one citizen push each
 other off it, over and over. The consulate keeps to this for you.
