@@ -660,13 +660,12 @@ async fn linked() -> Result<(), Fault> {
     };
     let mut deliveries = opened("/api/passport/messages").await?;
     let mut notifications = opened("/api/passport/notifications").await?;
-    let (mut delivered, mut noticed): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    let (mut delivered, mut noticed) = (remote::Events::default(), remote::Events::default());
     // Rule 2: the link's number, first.
     let mut first: Vec<String> = Vec::new();
     while first.is_empty() {
         let Some(Ok(Frame::Body(bytes))) = deliveries.next().await else { return Err(Fault::Failed("the citizen's deliveries ended before they began".to_string())) };
-        delivered.extend_from_slice(&bytes);
-        first = remote::events(&mut delivered);
+        first = delivered.take(&bytes);
     }
     let Ok(Delivery::Hello { link }) = serde_json::from_str::<Delivery>(&first.remove(0)) else {
         return Err(Fault::Failed("the citizen's gateway did not say the link's number first".to_string()));
@@ -703,15 +702,13 @@ async fn linked() -> Result<(), Fault> {
             stopped = &mut stopped => return Err(stopped.unwrap_or_else(|error| Fault::Failed(error.to_string()))),
             frame = deliveries.next() => {
                 let Some(Ok(Frame::Body(bytes))) = frame else { return Err(Fault::Failed("the citizen's deliveries ended".to_string())) };
-                delivered.extend_from_slice(&bytes);
-                for data in remote::events(&mut delivered) {
+                for data in delivered.take(&bytes) {
                     handed(&session, &data);
                 }
             }
             frame = notifications.next() => {
                 let Some(Ok(Frame::Body(bytes))) = frame else { return Err(Fault::Failed("the citizen's notifications ended".to_string())) };
-                noticed.extend_from_slice(&bytes);
-                for data in remote::events(&mut noticed) {
+                for data in noticed.take(&bytes) {
                     notified(&gateway, &data).await;
                 }
             }

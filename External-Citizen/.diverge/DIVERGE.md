@@ -152,7 +152,7 @@ Message the External Citizen as you would any agent. Text, images, audio and fil
 Structured decisions are not.
 
 **Your agent is not woken by a message.** It finds its messages when it looks. While it works, a
-Diverge tool's result begins with this when messages have come in:
+Diverge tool's result begins with this when messages came in meanwhile:
 
 ```
 <Citizen>
@@ -202,7 +202,7 @@ URL and a new key.
 | The agent does not start | the gateway's provider is not connected, or does not offer `expose` | connect one that does |
 | A message fails with `unauthorized` | this agent's authorizer refused it its gateway; the error has its words | allow `tools/api` on the gateway, and send the message again |
 | A message fails, saying there is no gateway | `tools` does not list the template `gateway` names | make a template that names it in both |
-| Your agent's Diverge tools are missing, or answer that the gateway is not authorized | the gateway's authorizer refused `agents/connect` | allow it, and connect again |
+| Your agent cannot connect, and is told the gateway is not authorized | the gateway's authorizer refused `agents/connect` | allow it, and connect again |
 | Nobody was asked | the gateway was refused, or `requests` names nobody there is | see the tool log of the gateway |
 | `/api/url` answers that the URL is closed | the provider has disconnected | the URL comes back when it reconnects |
 | Your agent is refused with `401` | the key is wrong | get it again |

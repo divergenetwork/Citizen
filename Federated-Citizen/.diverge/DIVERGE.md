@@ -176,7 +176,7 @@ Nothing of its own. Its conversation is your agent's, at home.
 | what you see | why | what to do |
 |---|---|---|
 | Every message fails `not_connected` | the passport is not connected, or `tools` does not list the template `gateway` names | check the passport at home, that this civilization allows the home one's account the gateway, and that both name one template |
-| A message fails `unauthorized` | the citizen's authorizer refused `tools/api` on its gateway | allow it, and send the message again |
+| A message fails `unauthorized` | the citizen's authorizer refused `tools/api` on its gateway | allow it, and send a message: that one still fails, and the citizen connects again |
 | A structured decision is refused | `structured_decisions` is `false` here, or on the passport | make both `true` |
 
 Source: <https://github.com/divergenetwork/Citizen>

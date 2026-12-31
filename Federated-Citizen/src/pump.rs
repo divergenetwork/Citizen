@@ -717,6 +717,31 @@ fn data(event: &[u8]) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// A stream of server-sent events, as its bytes come.
+#[derive(Debug, Default)]
+struct Events {
+    /// What has come and is not yet a whole event.
+    buffer: Vec<u8>,
+    /// How far into it is known to hold no event's end, so that a large
+    /// event is looked through once.
+    looked: usize,
+}
+
+impl Events {
+    /// The data of each event that `bytes` completes.
+    fn take(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buffer.extend_from_slice(bytes);
+        let mut found = Vec::new();
+        while let Some(at) = self.buffer[self.looked..].windows(2).position(|pair| pair == b"\n\n") {
+            let event: Vec<u8> = self.buffer.drain(..self.looked + at + 2).collect();
+            self.looked = 0;
+            found.extend(data(&event));
+        }
+        self.looked = self.buffer.len().saturating_sub(1);
+        found
+    }
+}
+
 /// Rule 1: the watch, opened and read, for as long as the agent lives.
 pub async fn pump() {
     let mut ended = ended().await.subscribe();
@@ -731,7 +756,7 @@ pub async fn pump() {
             continue;
         }
         if let Ok(mut answers) = watched {
-            let mut buffer: Vec<u8> = Vec::new();
+            let mut events = Events::default();
             let mut mine: Option<u64> = None;
             loop {
                 let frame = tokio::select! {
@@ -740,16 +765,12 @@ pub async fn pump() {
                     _ = ended.wait_for(|ended| ended.is_some() && *ended == mine) => break,
                 };
                 let Some(Ok(Frame::Body(bytes))) = frame else { break };
-                buffer.extend_from_slice(&bytes);
-                while let Some(at) = buffer.windows(2).position(|pair| pair == b"\n\n") {
-                    let event: Vec<u8> = buffer.drain(..at + 2).collect();
-                    if let Some(data) = data(&event) {
-                        let converted = convert::convert(&data);
-                        if let Converted::State { watch, .. } = converted {
-                            mine = Some(watch);
-                        }
-                        with(|route| route.hand(converted)).await;
+                for data in events.take(&bytes) {
+                    let converted = convert::convert(&data);
+                    if let Converted::State { watch, .. } = converted {
+                        mine = Some(watch);
                     }
+                    with(|route| route.hand(converted)).await;
                 }
             }
         }

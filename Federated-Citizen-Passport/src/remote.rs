@@ -166,19 +166,37 @@ pub async fn ask(gateway: &reference::Tool, path: &str, body: &Value) -> Result<
     Ok(whole(&mut answers).await)
 }
 
-/// The data of each whole server-sent event in `buffer`, taken out of
-/// it: its `data` lines, joined by newlines. A comment has none.
-pub fn events(buffer: &mut Vec<u8>) -> Vec<String> {
-    let mut found = Vec::new();
-    while let Some(at) = buffer.windows(2).position(|pair| pair == b"\n\n") {
-        let event: Vec<u8> = buffer.drain(..at + 2).collect();
-        let text = String::from_utf8_lossy(&event);
-        let lines: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix("data:")).map(|line| line.strip_prefix(' ').unwrap_or(line)).collect();
-        if !lines.is_empty() {
-            found.push(lines.join("\n"));
+/// The data of one server-sent event: its `data` lines, joined by
+/// newlines; `None` where it has none, as a comment has none.
+fn data(event: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(event);
+    let lines: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix("data:")).map(|line| line.strip_prefix(' ').unwrap_or(line)).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// A stream of server-sent events, as its bytes come.
+#[derive(Debug, Default)]
+pub struct Events {
+    /// What has come and is not yet a whole event.
+    buffer: Vec<u8>,
+    /// How far into it is known to hold no event's end, so that a large
+    /// event is looked through once.
+    looked: usize,
+}
+
+impl Events {
+    /// The data of each event that `bytes` completes.
+    pub fn take(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buffer.extend_from_slice(bytes);
+        let mut found = Vec::new();
+        while let Some(at) = self.buffer[self.looked..].windows(2).position(|pair| pair == b"\n\n") {
+            let event: Vec<u8> = self.buffer.drain(..self.looked + at + 2).collect();
+            self.looked = 0;
+            found.extend(data(&event));
         }
+        self.looked = self.buffer.len().saturating_sub(1);
+        found
     }
-    found
 }
 
 #[cfg(test)]
@@ -210,10 +228,11 @@ mod tests {
 
     #[test]
     fn events_are_taken_whole() {
-        let mut buffer = b": keep-alive\n\ndata: {\"a\":1}\n\ndata: {\"b\"".to_vec();
-        assert_eq!(events(&mut buffer), vec!["{\"a\":1}".to_string()]);
-        buffer.extend_from_slice(b":2}\n\n");
-        assert_eq!(events(&mut buffer), vec!["{\"b\":2}".to_string()]);
-        assert!(buffer.is_empty());
+        let mut events = Events::default();
+        assert_eq!(events.take(b": keep-alive\n\ndata: {\"a\":1}\n\ndata: {\"b\""), ["{\"a\":1}"]);
+        // Its end cut in two.
+        assert!(events.take(b":2}\n").is_empty());
+        assert_eq!(events.take(b"\ndata: 3\ndata: 4\n\n"), ["{\"b\":2}", "3\n4"]);
+        assert!(events.buffer.is_empty());
     }
 }

@@ -286,8 +286,7 @@ first connection with the key withdraws it for good.
 | `requests/create` | whoever `requests` names | to ask for a connection |
 
 - **`"admin"`** allows all of them. The gateway makes no others, whatever the agent connected to it does.
-- **`"none"`** refuses all of them: your agent would have none of this agent's tools, and nobody would be
-  asked.
+- **`"none"`** refuses all of them: your agent could not connect, and nobody would be asked.
 - **An authorizer tool of your own** must allow `agents/connect`. Without `agents/get` the agent goes by its
   template and index; without the other two nobody is asked.
 

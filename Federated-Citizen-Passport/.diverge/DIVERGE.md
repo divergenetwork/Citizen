@@ -198,7 +198,7 @@ Nothing. A message the citizen is sent while the passport is not connected is re
 
 | what you see | why | what to do |
 |---|---|---|
-| The citizen's tools never appear, and `whoami` says the passport is not authorized | the passport's authorizer refused it, or the other civilization refused this one's account; the answer has the refusal's words | allow it, then have your agent use `whoami` again |
+| The citizen's tools never appear, and `whoami` says the passport is not authorized | the passport's authorizer refused it, or the other civilization refused this one's account; the answer has the refusal's words | allow it, then have your agent use `whoami`: it still answers with the refusal, and the passport connects again |
 | The citizen's tools never appear, and `whoami` says not connected | the other civilization is not reached, or `agent` or `gateway` names another | check both against what that civilization shows |
 | Messages to the citizen fail `not_delivered` | the passport's authorizer refused `agents/message` | allow it |
 | Structured decisions are refused | `structured_decisions` is `false` here, or on the citizen | Make both `true` |

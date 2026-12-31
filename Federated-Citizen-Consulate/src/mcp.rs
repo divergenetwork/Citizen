@@ -143,7 +143,7 @@ pub fn tools() -> Vec<Tool> {
             CREATE,
             "Make a Federated Citizen on another civilization, and its passport here, which no agent has yet: give it to one with attach_citizen.",
         ),
-        tool::<Citizen>(DELETE, "Delete a Federated Citizen on its civilization, then its passport here. One that stops part way is finished when the citizens are next listed."),
+        tool::<Delete>(DELETE, "Delete a Federated Citizen on its civilization, then its passport here. One that stops part way is finished when the citizens are next listed."),
         tool::<Attach>(ATTACH, "Give a Federated Citizen's passport to an agent here, which is then the citizen. It is taken from any other agent first."),
         tool::<Citizen>(DETACH, "Take a Federated Citizen's passport from every agent here that has it."),
     ]
@@ -221,6 +221,12 @@ mod tests {
     fn every_tool_is_listed_once() {
         let listed: Vec<String> = tools().into_iter().map(|tool| tool.name.to_string()).collect();
         assert_eq!(listed, [LIST, CREATE, DELETE, ATTACH, DETACH]);
+    }
+
+    #[test]
+    fn a_tool_says_which_it_takes_a_justification_for() {
+        let justified: Vec<String> = tools().into_iter().filter(|tool| tool.input_schema.get("properties").is_some_and(|given| given.get("justification").is_some())).map(|tool| tool.name.to_string()).collect();
+        assert_eq!(justified, [CREATE, DELETE, ATTACH]);
     }
 
     #[test]
